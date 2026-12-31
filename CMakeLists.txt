@@ -18,6 +18,9 @@ target_sources(bf
             src/codegen.cppm
             src/obj_loader.cppm
             src/toolchain.cppm
+            src/ir_passes.cppm
+            src/ir_preeval.cppm
+            src/ir_types.cppm
             src/jit.cppm
             src/runtime.cppm
             src/runner.cppm

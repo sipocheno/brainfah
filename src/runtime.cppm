@@ -264,11 +264,12 @@ void interp_entry(unsigned char *base, void *raw_state) {
 #endif
 
   static const void *const labels[] = {
-      &&L_Add,       &&L_Set,         &&L_Move,       &&L_Probe,
-      &&L_Out,       &&L_In,          &&L_JumpIfZero, &&L_JumpIfNotZero,
-      &&L_IfNonZero, &&L_IfZero,      &&L_Else,       &&L_EndIf,
-      &&L_MulAdd,    &&L_MulAddClear, &&L_MulCells,   &&L_DivMod,
-      &&L_Scan,      &&L_ClearScan,   &&L_MoveJnz,    &&L_Halt,
+      &&L_Add,       &&L_Set,    &&L_Move,        &&L_Probe,
+      &&L_Out,       &&L_In,     &&L_JumpIfZero,  &&L_JumpIfNotZero,
+      &&L_IfNonZero, &&L_IfZero, &&L_IfGe,        &&L_Else,
+      &&L_EndIf,     &&L_MulAdd, &&L_MulAddClear, &&L_MulCells,
+      &&L_DivMod,    &&L_Scan,   &&L_ClearScan,   &&L_MoveJnz,
+      &&L_Halt,
   };
   static_assert(std::size(labels) == static_cast<std::size_t>(Op::Halt) + 1);
 
@@ -320,6 +321,12 @@ L_IfNonZero:
   BF_NEXT();
 L_IfZero:
   if (p[ip->off] != 0) {
+    ip = code + ip->arg + 1;
+    BF_DISPATCH();
+  }
+  BF_NEXT();
+L_IfGe:
+  if (p[ip->off] < ip->flags) {
     ip = code + ip->arg + 1;
     BF_DISPATCH();
   }
@@ -454,6 +461,9 @@ L_Halt:
       break;
     case Op::IfZero:
       ip = (p[ip->off] != 0) ? (code + ip->arg + 1) : (ip + 1);
+      break;
+    case Op::IfGe:
+      ip = (p[ip->off] < ip->flags) ? (code + ip->arg + 1) : (ip + 1);
       break;
     case Op::Else:
       ip = code + ip->arg + 1;

@@ -452,7 +452,7 @@ plan_build(const std::string_view program, const Config &cfg,
   h.update_field(pgo_fp);
   h.update_field(tag);
   h.update_field(cfg.tag());
-  h.update_field("codegen-v23");
+  h.update_field("codegen-v24");
   const std::string key = h.hex();
 
   const bool obj = obj_mode_enabled(tc, cfg, extra);

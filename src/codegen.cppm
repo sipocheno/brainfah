@@ -21,8 +21,8 @@ struct Chunk {
 };
 
 [[nodiscard]] constexpr bool is_neon_stride(const int s) noexcept {
-  return s == 2 || s == -2 || s == 3 || s == -3 || s == 4 || s == -4 ||
-         s == 8 || s == -8;
+  const int a = s > 0 ? s : -s;
+  return a >= 2 && a <= 16;
 }
 
 [[nodiscard]] std::string make_reg(const int off) {
@@ -35,7 +35,6 @@ struct Chunk {
 
 void emit_neon_stride_helper(std::string &out, const int s) {
   const int a = s > 0 ? s : -s;
-  const char dir = s > 0 ? 'p' : 'n';
 
   if (a == 2 || a == 3 || a == 4) {
     const int block = a * 16;
@@ -75,14 +74,17 @@ void emit_neon_stride_helper(std::string &out, const int s) {
           "}}\n"
           "static inline __attribute__((always_inline)) u8 *bf_scan_p{}(u8 *p) "
           "{{\n"
-          "    if (*p == 0) return p;\n"
+          "    if (!p[0]) return p;\n"
+          "    if (!p[{}]) return p + {};\n"
+          "    if (!p[{}]) return p + {};\n"
           "    return bf_scan_p{}_slow(p + {});\n"
           "}}\n"
           "#else\n"
           "static inline u8 *bf_scan_p{}(u8 *p) {{ while (*p) p += {}; return "
           "p; }}\n"
           "#endif\n\n",
-          a, max_off_right, ld_ins, clob, a, block, a, a, a, a, a, a);
+          a, max_off_right, ld_ins, clob, a, block, a, a, a, a, a * 2, a * 2, a,
+          a * 3, a, a);
     } else {
       out += std::format(
           "#ifdef __aarch64__\n"
@@ -109,7 +111,9 @@ void emit_neon_stride_helper(std::string &out, const int s) {
           "}}\n"
           "static inline __attribute__((always_inline)) u8 *bf_scan_n{}(u8 *p) "
           "{{\n"
-          "    if (*p == 0) return p;\n"
+          "    if (!p[0]) return p;\n"
+          "    if (!p[-{}]) return p - {};\n"
+          "    if (!p[-{}]) return p - {};\n"
           "    return bf_scan_n{}_slow(p - {});\n"
           "}}\n"
           "#else\n"
@@ -117,7 +121,7 @@ void emit_neon_stride_helper(std::string &out, const int s) {
           "p; }}\n"
           "#endif\n\n",
           a, span_back, max_off_left, span_back, ld_ins, clob, a, block, a, a,
-          a, a, a, a);
+          a, a, a * 2, a * 2, a, a * 3, a, a);
     }
     return;
   }
@@ -149,8 +153,10 @@ void emit_neon_stride_helper(std::string &out, const int s) {
           "}\n"
           "static inline __attribute__((always_inline)) u8 *bf_scan_p8(u8 *p) "
           "{\n"
-          "    if (*p == 0) return p;\n"
-          "    return bf_scan_p8_slow(p + 8);\n"
+          "    if (!p[0]) return p;\n"
+          "    if (!p[8]) return p + 8;\n"
+          "    if (!p[16]) return p + 16;\n"
+          "    return bf_scan_p8_slow(p + 24);\n"
           "}\n"
           "#else\n"
           "static inline u8 *bf_scan_p8(u8 *p) { while (*p) p += 8; return p; "
@@ -183,8 +189,10 @@ void emit_neon_stride_helper(std::string &out, const int s) {
           "}\n"
           "static inline __attribute__((always_inline)) u8 *bf_scan_n8(u8 *p) "
           "{\n"
-          "    if (*p == 0) return p;\n"
-          "    return bf_scan_n8_slow(p - 8);\n"
+          "    if (!p[0]) return p;\n"
+          "    if (!p[-8]) return p - 8;\n"
+          "    if (!p[-16]) return p - 16;\n"
+          "    return bf_scan_n8_slow(p - 24);\n"
           "}\n"
           "#else\n"
           "static inline u8 *bf_scan_n8(u8 *p) { while (*p) p -= 8; return p; "
@@ -193,7 +201,115 @@ void emit_neon_stride_helper(std::string &out, const int s) {
     }
     return;
   }
-  (void)dir;
+
+  // Страйды 5..7 и 9..16: одна 64-байтная загрузка ld1 + 4-регистровый tbl.
+  const int k = 1 + 63 / a;
+  const int step = k * a;
+  const bool wide16 = (k > 8);
+  const int pad_idx = (s > 0) ? 0 : 63;
+
+  std::string tbl_init;
+  for (int j = 0; j < 16; ++j) {
+    if (j != 0) {
+      tbl_init += ", ";
+    }
+    int v = pad_idx;
+    if (j < k) {
+      v = (s > 0) ? (j * a) : (63 - j * a);
+    } else if (!wide16 && j >= 8) {
+      v = 0;
+    }
+    tbl_init += std::format("{}", v);
+  }
+
+  const char *asm_body =
+      wide16 ? "\"ld1 {v0.16b, v1.16b, v2.16b, v3.16b}, [%1]\\n\\t\"\n"
+               "                \"tbl v4.16b, {v0.16b, v1.16b, v2.16b, "
+               "v3.16b}, %2.16b\\n\\t\"\n"
+               "                \"cmeq v4.16b, v4.16b, #0\\n\\t\"\n"
+               "                \"shrn v4.8b, v4.8h, #4\\n\\t\"\n"
+               "                \"fmov %0, d4\""
+             : "\"ld1 {v0.16b, v1.16b, v2.16b, v3.16b}, [%1]\\n\\t\"\n"
+               "                \"tbl v4.8b, {v0.16b, v1.16b, v2.16b, "
+               "v3.16b}, %2.8b\\n\\t\"\n"
+               "                \"cmeq v4.8b, v4.8b, #0\\n\\t\"\n"
+               "                \"fmov %0, d4\"";
+  const int shift_bits = wide16 ? 2 : 3;
+
+  if (s > 0) {
+    out += std::format(
+        "#ifdef __aarch64__\n"
+        "__attribute__((noinline)) static u8 *bf_scan_p{}_slow(u8 *p) {{\n"
+        "    const v16u8 idx = {{{}}};\n"
+        "    for (;;) {{\n"
+        "        if (((uintptr_t)p & 4095u) <= 4032u) {{\n"
+        "            uint64_t mask;\n"
+        "            __asm__(\n"
+        "                {}\n"
+        "                : \"=r\"(mask) : \"r\"(p), \"w\"(idx)\n"
+        "                : \"v0\", \"v1\", \"v2\", \"v3\", \"v4\", "
+        "\"memory\");\n"
+        "            if (mask != 0) return p + "
+        "((size_t)(__builtin_ctzll(mask) >> {}) * {}u);\n"
+        "            p += {};\n"
+        "        }} else {{\n"
+        "            if (*p == 0) return p;\n"
+        "            p += {};\n"
+        "        }}\n"
+        "    }}\n"
+        "}}\n"
+        "static inline __attribute__((always_inline)) u8 *bf_scan_p{}(u8 *p) "
+        "{{\n"
+        "    if (!p[0]) return p;\n"
+        "    if (!p[{}]) return p + {};\n"
+        "    if (!p[{}]) return p + {};\n"
+        "    if (!p[{}]) return p + {};\n"
+        "    return bf_scan_p{}_slow(p + {});\n"
+        "}}\n"
+        "#else\n"
+        "static inline u8 *bf_scan_p{}(u8 *p) {{ while (*p) p += {}; return "
+        "p; }}\n"
+        "#endif\n\n",
+        a, tbl_init, asm_body, shift_bits, a, step, a, a, a, a, a * 2, a * 2,
+        a * 3, a * 3, a, a * 4, a, a);
+  } else {
+    out += std::format(
+        "#ifdef __aarch64__\n"
+        "__attribute__((noinline)) static u8 *bf_scan_n{}_slow(u8 *p) {{\n"
+        "    const v16u8 idx = {{{}}};\n"
+        "    for (;;) {{\n"
+        "        if (((uintptr_t)p & 4095u) >= 63u) {{\n"
+        "            u8 *q = p - 63;\n"
+        "            uint64_t mask;\n"
+        "            __asm__(\n"
+        "                {}\n"
+        "                : \"=r\"(mask) : \"r\"(q), \"w\"(idx)\n"
+        "                : \"v0\", \"v1\", \"v2\", \"v3\", \"v4\", "
+        "\"memory\");\n"
+        "            if (mask != 0) return p - "
+        "((size_t)(__builtin_ctzll(mask) >> {}) * {}u);\n"
+        "            p -= {};\n"
+        "        }} else {{\n"
+        "            if (*p == 0) return p;\n"
+        "            p -= {};\n"
+        "        }}\n"
+        "    }}\n"
+        "}}\n"
+        "static inline __attribute__((always_inline)) u8 *bf_scan_n{}(u8 *p) "
+        "{{\n"
+        "    if (!p[0]) return p;\n"
+        "    if (!p[-{}]) return p - {};\n"
+        "    if (!p[-{}]) return p - {};\n"
+        "    if (!p[-{}]) return p - {};\n"
+        "    return bf_scan_n{}_slow(p - {});\n"
+        "}}\n"
+        "#else\n"
+        "static inline u8 *bf_scan_n{}(u8 *p) {{ while (*p) p -= {}; return "
+        "p; }}\n"
+        "#endif\n\n",
+        a, tbl_init, asm_body, shift_bits, a, step, a, a, a, a, a * 2, a * 2,
+        a * 3, a * 3, a, a * 4, a, a);
+  }
 }
 
 void emit_common_header(std::string &out, const bool needs_neon,
@@ -221,9 +337,15 @@ void emit_common_header(std::string &out, const bool needs_neon,
          "#define EOF (-1)\n"
          "typedef uint8_t u8;\n\n";
 
-  if (needs_neon || needs_clear_neon) {
+  const bool need_v16 = needs_neon || needs_clear_neon || !neon_strides.empty();
+  if (need_v16) {
     out += "#ifdef __aarch64__\n"
            "typedef uint8_t v16u8 __attribute__((vector_size(16)));\n"
+           "#endif\n\n";
+  }
+
+  if (needs_neon || needs_clear_neon) {
+    out += "#ifdef __aarch64__\n"
            "static inline __attribute__((always_inline)) uint64_t "
            "bf_neon_zero_mask(v16u8 v) {\n"
            "    uint64_t mask;\n"
@@ -276,8 +398,10 @@ void emit_common_header(std::string &out, const bool needs_neon,
         "}\n"
         "static inline __attribute__((always_inline)) u8 *scan_right_1(u8 *p) "
         "{\n"
-        "    if (*p == 0) return p;\n"
-        "    return bf_scan_right_1_slow(p + 1);\n"
+        "    if (!p[0]) return p;\n"
+        "    if (!p[1]) return p + 1;\n"
+        "    if (!p[2]) return p + 2;\n"
+        "    return bf_scan_right_1_slow(p + 3);\n"
         "}\n\n"
         "__attribute__((noinline)) static u8 *bf_scan_left_1_slow(u8 *p) {\n"
         "    uintptr_t mis = (uintptr_t)p & 15u;\n"
@@ -307,8 +431,10 @@ void emit_common_header(std::string &out, const bool needs_neon,
         "}\n"
         "static inline __attribute__((always_inline)) u8 *scan_left_1(u8 *p) "
         "{\n"
-        "    if (*p == 0) return p;\n"
-        "    return bf_scan_left_1_slow(p - 1);\n"
+        "    if (!p[0]) return p;\n"
+        "    if (!p[-1]) return p - 1;\n"
+        "    if (!p[-2]) return p - 2;\n"
+        "    return bf_scan_left_1_slow(p - 3);\n"
         "}\n\n";
   }
 
@@ -514,7 +640,6 @@ make_parallel_units(const std::vector<Chunk> &chunks,
   std::vector<std::string> units;
   units.reserve(groups.size() + 1);
 
-  // Главный модуль (unit 0): состояние, таблица bf_segs, bf_nsegs и bf_run.
   {
     std::string m;
     emit_common_header(m, false, false, {}, {}, unroll);
@@ -547,7 +672,6 @@ make_parallel_units(const std::vector<Chunk> &chunks,
     units.push_back(std::move(m));
   }
 
-  // Модули-сегменты (unit 1..N): включают только нужные им хелперы.
   for (const auto &g : groups) {
     bool group_neon = false;
     bool group_clear = false;
@@ -712,8 +836,7 @@ generate_c(const ProgramIr &prog, const Config &cfg,
     line("}");
   };
 
-  // If-conversion для коротких `if (cell) / if (!cell) { straight-line body }`
-  // без Else.
+  // If-conversion для коротких `if (cond) { straight-line body }` без Else.
   const auto try_branchless = [&](const std::size_t open,
                                   const bool regs) -> std::size_t {
     if (cfg.branchless == 0) {
@@ -721,7 +844,7 @@ generate_c(const ProgramIr &prog, const Config &cfg,
     }
     const auto end_idx = static_cast<std::size_t>(ir[open].arg);
     if (ir[end_idx].op != Op::EndIf) {
-      return 0; // есть Else
+      return 0;
     }
     const std::size_t max_ops = cfg.branchless == 1 ? 4 : 12;
     if (end_idx <= open + 1 || end_idx - open - 1 > max_ops) {
@@ -753,8 +876,6 @@ generate_c(const ProgramIr &prog, const Config &cfg,
       }
     }
 
-    // Без регистровой промоции не делаем спекулятивных загрузок посторонних
-    // смещений (защита от ложных SIGSEGV в PROT_NONE).
     if (!regs && cells.size() > 1) {
       return 0;
     }
@@ -763,10 +884,14 @@ generate_c(const ProgramIr &prog, const Config &cfg,
       return cell_ref(off, regs);
     };
 
+    const std::string cond_rhs =
+        (ir[open].op == Op::IfNonZero) ? std::string{"!= 0"}
+        : (ir[open].op == Op::IfZero)  ? std::string{"== 0"}
+                                       : std::format(">= {}u", ir[open].flags);
+
     line("{");
     ++depth;
-    line(std::format("const int cnd = {} {};", ref(ir[open].off),
-                     ir[open].op == Op::IfNonZero ? "!= 0" : "== 0"));
+    line(std::format("const int cnd = {} {};", ref(ir[open].off), cond_rhs));
     for (const int off : cells) {
       line(std::format("u8 {} = {};", make_tmp(off), ref(off)));
     }
@@ -805,9 +930,7 @@ generate_c(const ProgramIr &prog, const Config &cfg,
     return end_idx;
   };
 
-  // Strided record-циклы `while (p[t]) { body; p += s; }` без лишней проверки
-  // на первой итерации (`do { ... } while`) и с безопасной поддержкой
-  // ветвлений.
+  // Strided record-циклы `while (p[t]) { body; p += s; }`.
   const auto try_strided = [&](const std::size_t open) -> std::size_t {
     if (!cfg.strided) {
       return 0;
@@ -855,8 +978,6 @@ generate_c(const ProgramIr &prog, const Config &cfg,
         note(b.off, true, true);
         break;
       case Op::Set:
-        // Если Set внутри условной ветки — при записи обратно на выходе из
-        // итерации нужно сохранить старое значение, поэтому также читаем.
         note(b.off, nested > 0, true);
         break;
       case Op::MulAdd:
@@ -881,6 +1002,7 @@ generate_c(const ProgramIr &prog, const Config &cfg,
         break;
       case Op::IfNonZero:
       case Op::IfZero:
+      case Op::IfGe:
         note(b.off, true, false);
         ++nested;
         break;
@@ -901,7 +1023,7 @@ generate_c(const ProgramIr &prog, const Config &cfg,
     const int max_u = *uncond.rbegin();
     for (const int o : cond_cells) {
       if (o < min_u || o > max_u) {
-        return 0; // Защита от спекулятивного чтения в PROT_NONE.
+        return 0;
       }
     }
 
@@ -991,6 +1113,14 @@ generate_c(const ProgramIr &prog, const Config &cfg,
         line(std::format("if (!{}) {{", make_reg(b.off)));
         ++depth;
         break;
+      case Op::IfGe:
+        if (const std::size_t e = try_branchless(k, true); e != 0) {
+          k = e;
+          break;
+        }
+        line(std::format("if ({} >= {}u) {{", make_reg(b.off), b.flags));
+        ++depth;
+        break;
       case Op::Else:
         --depth;
         line("} else {");
@@ -1070,6 +1200,14 @@ generate_c(const ProgramIr &prog, const Config &cfg,
       line(std::format("if (!p[{}]) {{", in.off));
       ++depth;
       break;
+    case Op::IfGe:
+      if (const std::size_t e = try_branchless(i, false); e != 0) {
+        i = e;
+        break;
+      }
+      line(std::format("if (p[{}] >= {}u) {{", in.off, in.flags));
+      ++depth;
+      break;
     case Op::Else:
       --depth;
       line("} else {");
@@ -1115,7 +1253,6 @@ generate_c(const ProgramIr &prog, const Config &cfg,
           if (is_uncond && is_overwrite) {
             def_written.insert(off);
           } else if (!is_uncond && !def_written.contains(off)) {
-            // Условная запись потребует сохранения старого значения на выходе.
             read_before_write.insert(off);
           }
         }
@@ -1160,6 +1297,7 @@ generate_c(const ProgramIr &prog, const Config &cfg,
           break;
         case Op::IfNonZero:
         case Op::IfZero:
+        case Op::IfGe:
           touch(body.off, true, false, false);
           ++nested;
           break;
@@ -1278,6 +1416,15 @@ generate_c(const ProgramIr &prog, const Config &cfg,
             line(std::format("if (!{}) {{", make_reg(body.off)));
             ++depth;
             break;
+          case Op::IfGe:
+            if (const std::size_t e = try_branchless(k, true); e != 0) {
+              k = e;
+              break;
+            }
+            line(std::format("if ({} >= {}u) {{", make_reg(body.off),
+                             body.flags));
+            ++depth;
+            break;
           case Op::Else:
             --depth;
             line("} else {");
@@ -1369,8 +1516,6 @@ generate_c(const ProgramIr &prog, const Config &cfg,
       break;
     }
 
-    // На границе операторов верхнего уровня разрезаем крупные программы на
-    // чанки.
     if (depth == 1 && cur().body.size() >= kSeg) {
       chunks.emplace_back();
     }

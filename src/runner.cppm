@@ -140,12 +140,27 @@ struct Race {
   pid_t pid{-1};
   bool ready{false};
   bool failed{false};
+  std::chrono::steady_clock::time_point start_time{};
+  std::chrono::steady_clock::time_point ready_time{};
+  double grace_secs{0.0};
 };
 
 [[nodiscard]] bool race_poll(void *raw_ctx) {
   auto &r = *static_cast<Race *>(raw_ctx);
-  if (r.ready || r.failed || r.pid <= 0) {
-    return r.ready;
+  if (r.failed) {
+    return false;
+  }
+  if (r.ready) {
+    if (r.grace_secs <= 0.0) {
+      return true;
+    }
+    const double waited = std::chrono::duration<double>(
+                              std::chrono::steady_clock::now() - r.ready_time)
+                              .count();
+    return waited >= r.grace_secs;
+  }
+  if (r.pid <= 0) {
+    return false;
   }
   int st = 0;
   const pid_t w = ::waitpid(r.pid, &st, WNOHANG);
@@ -153,14 +168,25 @@ struct Race {
     r.pid = -1;
     if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
       r.ready = true;
-    } else {
-      r.failed = true;
+      r.ready_time = std::chrono::steady_clock::now();
+      const double compile_secs =
+          std::chrono::duration<double>(r.ready_time - r.start_time).count();
+      // Если Clang собрался быстро (<120 мс, например factor.b), прерываем JIT
+      // сразу; при долгой сборке даём JIT окно доработки, чтобы не выбрасывать
+      // почти завершённую работу ради перезапуска -O3 с нуля.
+      if (compile_secs < 0.12) {
+        r.grace_secs = 0.0;
+        return true;
+      }
+      r.grace_secs = std::min(compile_secs * 0.45, 0.12);
+      return false;
     }
+    r.failed = true;
   } else if (w < 0 && errno != EINTR) {
     r.pid = -1;
     r.failed = true;
   }
-  return r.ready;
+  return false;
 }
 
 [[nodiscard]] bool use_jit_tier() noexcept {
@@ -468,7 +494,9 @@ void run_tiered(const std::string_view program, const bool no_cache,
     return;
   }
 
+  const auto t0 = std::chrono::steady_clock::now();
   Race race;
+  race.start_time = t0;
   race.pid = spawn_compile(plan);
   if (race.pid < 0) {
     remove_plan_files(plan);
@@ -476,7 +504,6 @@ void run_tiered(const std::string_view program, const bool no_cache,
     return;
   }
 
-  const auto t0 = std::chrono::steady_clock::now();
   static const std::string no_input;
   const std::string *input_ptr =
       ctx.stdin_buf.loaded() ? &ctx.stdin_buf.data() : &no_input;
@@ -491,7 +518,7 @@ void run_tiered(const std::string_view program, const bool no_cache,
     const double secs =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
             .count();
-    if (no_cache || secs < 0.08) {
+    if (no_cache || env_has("BF_NO_UPGRADE") || secs < 0.08) {
       ::kill(-race.pid, SIGKILL);
       (void)waitpid_retry(race.pid, nullptr);
       remove_plan_files(plan);
