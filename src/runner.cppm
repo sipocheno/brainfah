@@ -1,0 +1,577 @@
+module;
+
+#include <cstdio>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+export module bf.runner;
+
+import std;
+import bf.config;
+import bf.ir;
+import bf.toolchain;
+import bf.runtime;
+
+export namespace bf {
+
+struct RunnerContext {
+  Config cfg{};
+  StdinBuffer stdin_buf{};
+  char **argv{nullptr};
+  bool no_parallel{false};
+};
+
+} // namespace bf
+
+namespace {
+
+using namespace bf;
+namespace fs = std::filesystem;
+
+class ScopedEnv {
+  std::string name_;
+  std::optional<std::string> prev_;
+
+public:
+  ScopedEnv(std::string name, const std::string &value)
+      : name_{std::move(name)}, prev_{env_get(name_.c_str())} {
+    ::setenv(name_.c_str(), value.c_str(), 1);
+  }
+
+  ~ScopedEnv() {
+    if (prev_) {
+      ::setenv(name_.c_str(), prev_->c_str(), 1);
+    } else {
+      ::unsetenv(name_.c_str());
+    }
+  }
+
+  ScopedEnv(const ScopedEnv &) = delete;
+  ScopedEnv &operator=(const ScopedEnv &) = delete;
+};
+
+void redirect_stdio_to_devnull() noexcept {
+  const int dn = ::open("/dev/null", O_RDWR);
+  if (dn >= 0) {
+    ::dup2(dn, STDIN_FILENO);
+    ::dup2(dn, STDOUT_FILENO);
+    ::dup2(dn, STDERR_FILENO);
+    if (dn > STDERR_FILENO) {
+      ::close(dn);
+    }
+  }
+}
+
+[[nodiscard]] bool waitpid_retry(const pid_t pid, int *status) noexcept {
+  for (;;) {
+    const pid_t r = ::waitpid(pid, status, 0);
+    if (r >= 0) {
+      return true;
+    }
+    if (errno != EINTR) {
+      return false;
+    }
+  }
+}
+
+[[nodiscard]] int read_retry_attempt() noexcept {
+  const auto v = env_get("BF_RETRY");
+  if (!v || v->empty()) {
+    return 0;
+  }
+  int attempt = 0;
+  const char *begin = v->data();
+  const char *end = begin + v->size();
+  const auto [ptr, ec] = std::from_chars(begin, end, attempt);
+  if (ec != std::errc{} || ptr != end || attempt < 0) {
+    return 0;
+  }
+  return attempt;
+}
+
+[[noreturn]] void recover_by_restart(const LoadError &err,
+                                     const RunnerContext &ctx) {
+  if (env_has("BF_LOADER_DEBUG")) {
+    std::println(stderr, "[loader] {} failed: {}", err.path(), err.what());
+  }
+  std::error_code ec;
+  fs::remove(err.path(), ec);
+
+  const int attempt = read_retry_attempt();
+  if (ctx.argv != nullptr && attempt == 0) {
+    ::setenv("BF_RETRY", "1", 1);
+  } else if (ctx.argv != nullptr && attempt == 1 && err.is_object()) {
+    try {
+      write_file_exact(get_toolchain().dir / "bf_obj_unsupported",
+                       std::string{err.what()} + '\n');
+    } catch (...) {
+    }
+    ::setenv("BF_NO_OBJ", "1", 1);
+    ::setenv("BF_RETRY", "2", 1);
+  } else {
+    throw std::runtime_error{
+        std::format("cannot load native code: {}", err.what())};
+  }
+
+  ctx.stdin_buf.rewind_for_restart();
+  std::fflush(nullptr);
+  ::execvp(ctx.argv[0], ctx.argv);
+  throw std::runtime_error{std::format("cannot restart: {}", err.what())};
+}
+
+[[nodiscard]] std::unique_ptr<LibraryHandle>
+load_library_or_recover(const std::string &path, const RunnerContext &ctx) {
+  try {
+    auto lib = std::make_unique<LibraryHandle>(path);
+    ::unsetenv("BF_RETRY");
+    return lib;
+  } catch (const LoadError &err) {
+    recover_by_restart(err, ctx);
+  }
+}
+
+struct Race {
+  pid_t pid{-1};
+  bool ready{false};
+  bool failed{false};
+};
+
+[[nodiscard]] bool race_poll(void *raw_ctx) {
+  auto &r = *static_cast<Race *>(raw_ctx);
+  if (r.ready || r.failed || r.pid <= 0) {
+    return r.ready;
+  }
+  int st = 0;
+  const pid_t w = ::waitpid(r.pid, &st, WNOHANG);
+  if (w == r.pid) {
+    r.pid = -1;
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+      r.ready = true;
+    } else {
+      r.failed = true;
+    }
+  } else if (w < 0 && errno != EINTR) {
+    r.pid = -1;
+    r.failed = true;
+  }
+  return r.ready;
+}
+
+[[nodiscard]] bool fast_tier_enabled(const Config &cfg,
+                                     const bool no_cache) noexcept {
+  return !no_cache && cfg.pgo == 0 && !env_has("BF_CFLAGS") &&
+         !env_has("BF_NO_FAST");
+}
+
+void upgrade_in_background(const std::string_view program, const Config &cfg,
+                           const bool no_parallel) {
+  if (env_has("BF_NO_UPGRADE")) {
+    return;
+  }
+  fs::path marker;
+  bool created_marker = false;
+  try {
+    const BuildPlan up =
+        plan_build(program, cfg, false, no_parallel, {}, {}, nullptr, false);
+    if (up.cached) {
+      return;
+    }
+    std::error_code ec;
+    marker = up.lib + ".up";
+    if (fs::exists(marker, ec)) {
+      const auto mtime = fs::last_write_time(marker, ec);
+      if (!ec && (fs::file_time_type::clock::now() - mtime) <
+                     std::chrono::seconds{60}) {
+        return; // Апгрейд уже выполняется другим процессом.
+      }
+    }
+    write_file_exact(marker, "1\n");
+    created_marker = true;
+
+    const BuildPlan plan =
+        plan_build(program, cfg, false, no_parallel, {}, {}, nullptr, true);
+    if (plan.cached) {
+      fs::remove(marker, ec);
+      return;
+    }
+    if (spawn_compile(plan, marker) < 0) {
+      fs::remove(marker, ec);
+      remove_plan_files(plan);
+    }
+  } catch (const std::exception &) {
+    if (created_marker) {
+      std::error_code ec;
+      fs::remove(marker, ec);
+    }
+  }
+}
+
+void run_interpreter_only(const std::string_view program,
+                          const std::string_view why, RunnerContext &ctx) {
+  std::println(
+      stderr, "warning: native build unavailable; using the interpreter{}",
+      env_has("BF_LOADER_DEBUG") ? std::format(" ({})", why) : std::string{});
+  if (program.find(',') != std::string_view::npos) {
+    ctx.stdin_buf.preload_if_regular();
+  }
+  const ProgramIr prog = compile_ir(program);
+  const std::string *input_ptr =
+      ctx.stdin_buf.loaded() ? &ctx.stdin_buf.data() : nullptr;
+  (void)run_interp(prog, input_ptr, nullptr, nullptr);
+}
+
+void train_pgo(const std::string_view program, const Config &cfg,
+               const bool quiet, RunnerContext &ctx) {
+  const Toolchain tc = get_toolchain();
+  const fs::path prof = pgo_profile_path(program, cfg, tc);
+  const auto pid = static_cast<long>(::getpid());
+  const fs::path raw =
+      tc.dir / std::format("{}.{}.profraw", prof.stem().string(), pid);
+
+  const ScopedEnv prof_env{"LLVM_PROFILE_FILE", raw.string()};
+
+  Config gen_cfg = cfg;
+  gen_cfg.pgo = 0;
+  const std::string gen =
+      build_library(program, gen_cfg, true, ctx.no_parallel,
+                    "-fprofile-instr-generate -DBF_PGO", "pgo-gen");
+
+  try {
+    if (quiet) {
+      const pid_t child = ::fork();
+      if (child < 0) {
+        throw std::runtime_error{"fork failed for PGO training"};
+      }
+      if (child == 0) {
+        redirect_stdio_to_devnull();
+        ::alarm(300);
+        try {
+          const LibraryHandle lib{gen};
+          run_native(lib, ctx.stdin_buf);
+          if (lib.dump() != nullptr) {
+            lib.dump()();
+          }
+        } catch (...) {
+          ::_exit(1);
+        }
+        ::_exit(0);
+      }
+      int st = 0;
+      if (!waitpid_retry(child, &st) || !WIFEXITED(st) ||
+          WEXITSTATUS(st) != 0) {
+        throw std::runtime_error{"PGO training run failed"};
+      }
+    } else {
+      const auto lib = load_library_or_recover(gen, ctx);
+      run_native(*lib, ctx.stdin_buf);
+      if (lib->dump() != nullptr) {
+        lib->dump()();
+      }
+    }
+  } catch (...) {
+    std::error_code ec;
+    fs::remove(raw, ec);
+    throw;
+  }
+
+  const fs::path tmp =
+      tc.dir / std::format("{}.{}.tmp.profdata", prof.stem().string(), pid);
+  const std::string cmd =
+      std::format("{} merge -output={} {}", find_profdata(tc.cc_raw),
+                  shell_quote(tmp.string()), shell_quote(raw.string()));
+  const int rc = std::system(cmd.c_str());
+
+  std::error_code ec;
+  fs::remove(raw, ec);
+  if (rc != 0) {
+    fs::remove(tmp, ec);
+    throw std::runtime_error{
+        "llvm-profdata merge failed (set BF_PROFDATA to its path)"};
+  }
+  fs::rename(tmp, prof);
+}
+
+[[nodiscard]] double time_variant(const std::string_view program,
+                                  const Config &cfg, const int reps,
+                                  RunnerContext &ctx) {
+  std::string path;
+  try {
+    path = build_library(program, cfg, false, ctx.no_parallel);
+  } catch (const std::exception &) {
+    return 1e30;
+  }
+
+  double best = 1e30;
+  for (int r = 0; r < reps; ++r) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const pid_t child = ::fork();
+    if (child < 0) {
+      return 1e30;
+    }
+    if (child == 0) {
+      redirect_stdio_to_devnull();
+      ::alarm(300);
+      try {
+        const LibraryHandle lib{path};
+        run_native(lib, ctx.stdin_buf);
+      } catch (...) {
+        ::_exit(1);
+      }
+      ::_exit(0);
+    }
+    int st = 0;
+    if (!waitpid_retry(child, &st)) {
+      return 1e30;
+    }
+    const double dt =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+            .count();
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+      return 1e30;
+    }
+    best = std::min(best, dt);
+  }
+  return best;
+}
+
+} // namespace
+
+export namespace bf {
+
+void load_tuned_config(const std::string_view program, Config &cfg) {
+  Toolchain tc;
+  try {
+    tc = get_toolchain();
+  } catch (const std::exception &) {
+    return;
+  }
+  std::ifstream f{tune_file_path(program, tc)};
+  Config c;
+  if (f >> c.scan >> c.flagset >> c.promote >> c.branchless >> c.unroll >>
+          c.strided >> c.pgo &&
+      c.is_valid()) {
+    cfg = c;
+  }
+  if (cfg.pgo != 0) {
+    std::error_code ec;
+    if (!fs::exists(pgo_profile_path(program, cfg, tc), ec)) {
+      cfg.pgo = 0;
+    }
+  }
+}
+
+void run_tiered(const std::string_view program, const bool no_cache,
+                RunnerContext &ctx) {
+  const bool has_input = program.find(',') != std::string_view::npos;
+  if (has_input) {
+    ctx.stdin_buf.preload_if_regular();
+  }
+
+  try {
+    (void)get_toolchain();
+  } catch (const std::exception &e) {
+    run_interpreter_only(program, e.what(), ctx);
+    return;
+  }
+
+  const bool fast = fast_tier_enabled(ctx.cfg, no_cache);
+#ifdef __APPLE__
+  // -rotation-max-header-size=0: LoopRotate доминировал во времени -O1 сборки
+  // при неизменной скорости сгенерированного кода.
+  constexpr std::string_view fast_extra =
+      "-O1 -mllvm -rotation-max-header-size=0";
+#else
+  constexpr std::string_view fast_extra = "-O1";
+#endif
+  const std::string_view extra = fast ? fast_extra : "";
+  const std::string_view tag = fast ? "fast" : "";
+
+  std::string full_lib;
+  if (fast) {
+    const BuildPlan full = plan_build(program, ctx.cfg, no_cache,
+                                      ctx.no_parallel, {}, {}, nullptr, false);
+    full_lib = full.lib;
+    if (full.cached) {
+      const auto lib = load_library_or_recover(full.lib, ctx);
+      run_native(*lib, ctx.stdin_buf);
+      return;
+    }
+  }
+
+  const auto run_and_maybe_upgrade = [&](const std::string &path) {
+    const auto lib = load_library_or_recover(path, ctx);
+    const auto t0 = std::chrono::steady_clock::now();
+    run_native(*lib, ctx.stdin_buf);
+    const double secs =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+            .count();
+    if (fast && path != full_lib && secs > 0.1) {
+      upgrade_in_background(program, ctx.cfg, ctx.no_parallel);
+    }
+  };
+
+  const auto build_and_run = [&] {
+    std::string path;
+    try {
+      path = build_library(program, ctx.cfg, no_cache, ctx.no_parallel, extra,
+                           tag);
+    } catch (const std::exception &e) {
+      run_interpreter_only(program, e.what(), ctx);
+      return;
+    }
+    run_and_maybe_upgrade(path);
+  };
+
+  const bool eligible =
+      !env_has("BF_NO_TIER") && (!has_input || ctx.stdin_buf.loaded());
+  const BuildPlan probe = plan_build(
+      program, ctx.cfg, no_cache, ctx.no_parallel, extra, tag, nullptr, false);
+  if (probe.cached || !eligible) {
+    build_and_run();
+    return;
+  }
+
+  const ProgramIr prog = compile_ir(program);
+  BuildPlan plan;
+  try {
+    plan = plan_build(program, ctx.cfg, no_cache, ctx.no_parallel, extra, tag,
+                      &prog, true);
+  } catch (const std::exception &e) {
+    run_interpreter_only(program, e.what(), ctx);
+    return;
+  }
+
+  Race race;
+  race.pid = spawn_compile(plan);
+  if (race.pid < 0) {
+    remove_plan_files(plan);
+    build_and_run();
+    return;
+  }
+
+  const auto t0 = std::chrono::steady_clock::now();
+  static const std::string no_input;
+  const std::string *input_ptr =
+      ctx.stdin_buf.loaded() ? &ctx.stdin_buf.data() : &no_input;
+  const bool finished = run_interp(prog, input_ptr, race_poll, &race);
+  if (!finished) {
+    run_and_maybe_upgrade(plan.lib);
+    return;
+  }
+
+  if (race.pid > 0) {
+    const double secs =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+            .count();
+    if (secs < 0.25) {
+      ::kill(-race.pid, SIGKILL);
+      (void)waitpid_retry(race.pid, nullptr);
+      remove_plan_files(plan);
+    }
+  }
+}
+
+void run_pgo(const std::string_view program, const bool no_cache,
+             RunnerContext &ctx) {
+  if (program.find(',') != std::string_view::npos) {
+    ctx.stdin_buf.preload_if_regular();
+  }
+  const Toolchain tc = get_toolchain();
+  ctx.cfg.pgo = 1;
+  std::error_code ec;
+  if (no_cache || !fs::exists(pgo_profile_path(program, ctx.cfg, tc), ec)) {
+    train_pgo(program, ctx.cfg, false, ctx);
+    // Прогреваем кэш для следующего запуска.
+    (void)build_library(program, ctx.cfg, true, ctx.no_parallel);
+    return;
+  }
+  const std::string path =
+      build_library(program, ctx.cfg, no_cache, ctx.no_parallel);
+  const auto lib = load_library_or_recover(path, ctx);
+  run_native(*lib, ctx.stdin_buf);
+}
+
+void run_tune(const std::string_view program, RunnerContext &ctx) {
+  if (program.find(',') != std::string_view::npos) {
+    throw std::runtime_error{"--tune needs a program without input (',')"};
+  }
+
+  Config best{};
+  double best_t = time_variant(program, best, 3, ctx);
+  if (best_t > 1e29) {
+    throw std::runtime_error{"baseline variant failed to build or run"};
+  }
+  std::println(stderr, "baseline {:<12} {:.3f}s", best.tag(), best_t);
+
+  const auto try_cfg = [&](const Config &cand) {
+    const double t = time_variant(program, cand, 3, ctx);
+    std::println(stderr, "         {:<12} {:.3f}s", cand.tag(), t);
+    if (t < best_t * 0.98) {
+      best_t = t;
+      best = cand;
+    }
+  };
+
+  for (const int v : {1, 0}) {
+    Config cand = best;
+    cand.scan = v;
+    try_cfg(cand);
+  }
+  {
+    Config cand = best;
+    cand.strided = 0;
+    try_cfg(cand);
+  }
+  if (best.scan == 3) {
+    for (const int v : {2, 6, 8}) {
+      Config cand = best;
+      cand.unroll = v;
+      try_cfg(cand);
+    }
+  }
+  for (int v = 1; v <= 4; ++v) {
+    Config cand = best;
+    cand.flagset = v;
+    try_cfg(cand);
+  }
+  for (const int v : {1, 2}) {
+    Config cand = best;
+    cand.branchless = v;
+    try_cfg(cand);
+  }
+  for (const int v : {12, 20, 40, 64}) {
+    Config cand = best;
+    cand.promote = v;
+    try_cfg(cand);
+  }
+
+  try {
+    train_pgo(program, best, true, ctx);
+    Config cand = best;
+    cand.pgo = 1;
+    try_cfg(cand);
+  } catch (const std::exception &e) {
+    std::println(stderr, "         pgo skipped: {}", e.what());
+  }
+
+  const Toolchain tc = get_toolchain();
+  const fs::path tune_path = tune_file_path(program, tc);
+  const fs::path tmp_path =
+      tc.dir / std::format("{}.{}.tmp", tune_path.filename().string(),
+                           static_cast<long>(::getpid()));
+  const std::string text = std::format(
+      "{} {} {} {} {} {} {}\n", best.scan, best.flagset, best.promote,
+      best.branchless, best.unroll, best.strided, best.pgo);
+  write_file_exact(tmp_path, text);
+  fs::rename(tmp_path, tune_path);
+
+  ctx.cfg = best;
+  std::println(stderr, "selected {} ({:.3f}s)", best.tag(), best_t);
+}
+
+} // namespace bf
