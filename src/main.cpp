@@ -2,8 +2,6 @@
 #include <unistd.h>
 
 import std;
-
-import std;
 import bf.config;
 import bf.ir;
 import bf.codegen;

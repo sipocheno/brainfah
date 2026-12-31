@@ -1,10 +1,19 @@
 module;
 
+#ifdef __APPLE__
+#include <crt_externs.h>
+#endif
+#include <errno.h>
 #include <fcntl.h>
+#include <spawn.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#ifndef __APPLE__
+extern char **environ;
+#endif
 
 export module bf.toolchain;
 
@@ -17,6 +26,22 @@ namespace {
 
 using namespace bf;
 namespace fs = std::filesystem;
+
+[[nodiscard]] char **get_environ() noexcept {
+#ifdef __APPLE__
+  return *_NSGetEnviron();
+#else
+  return environ;
+#endif
+}
+
+[[nodiscard]] bool is_executable_file(const std::string &path) noexcept {
+  if (::access(path.c_str(), X_OK) != 0) {
+    return false;
+  }
+  struct stat st{};
+  return ::stat(path.c_str(), &st) == 0 && !S_ISDIR(st.st_mode);
+}
 
 [[nodiscard]] std::string file_fingerprint(const fs::path &p) {
   std::error_code ec;
@@ -37,7 +62,7 @@ namespace fs = std::filesystem;
   }
   if (exe.find('/') != std::string_view::npos) {
     const std::string exe_str{exe};
-    if (::access(exe_str.c_str(), X_OK) == 0) {
+    if (is_executable_file(exe_str)) {
       return fs::path{exe_str};
     }
     return {};
@@ -56,7 +81,7 @@ namespace fs = std::filesystem;
     const fs::path cand =
         (dir.empty() ? fs::path{"."} : fs::path{std::string{dir}}) /
         std::string{exe};
-    if (::access(cand.c_str(), X_OK) == 0) {
+    if (is_executable_file(cand.string())) {
       return cand;
     }
     if (end == paths.size()) {
@@ -67,23 +92,155 @@ namespace fs = std::filesystem;
   return {};
 }
 
+[[nodiscard]] std::vector<std::string> split_args(const std::string_view s) {
+  std::vector<std::string> out;
+  std::string cur;
+  bool in_token = false;
+  bool in_single = false;
+  bool in_double = false;
+
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    const char c = s[i];
+    if (in_single) {
+      if (c == '\'') {
+        in_single = false;
+      } else {
+        cur.push_back(c);
+      }
+      continue;
+    }
+    if (in_double) {
+      if (c == '"') {
+        in_double = false;
+      } else if (c == '\\' && i + 1 < s.size()) {
+        const char next = s[i + 1];
+        if (next == '"' || next == '\\' || next == '$' || next == '`') {
+          cur.push_back(next);
+          ++i;
+        } else {
+          cur.push_back(c);
+        }
+      } else {
+        cur.push_back(c);
+      }
+      continue;
+    }
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+      if (in_token) {
+        out.push_back(std::move(cur));
+        cur.clear();
+        in_token = false;
+      }
+      continue;
+    }
+    in_token = true;
+    if (c == '\'') {
+      in_single = true;
+    } else if (c == '"') {
+      in_double = true;
+    } else if (c == '\\' && i + 1 < s.size()) {
+      cur.push_back(s[++i]);
+    } else {
+      cur.push_back(c);
+    }
+  }
+  if (in_token) {
+    out.push_back(std::move(cur));
+  }
+  return out;
+}
+
+[[nodiscard]] bool wait_child_ok(const pid_t pid) noexcept {
+  int st = 0;
+  for (;;) {
+    const pid_t r = ::waitpid(pid, &st, 0);
+    if (r == pid) {
+      return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    }
+    if (r < 0 && errno == EINTR) {
+      continue;
+    }
+    return false;
+  }
+}
+
+[[nodiscard]] pid_t spawn_argv(const std::vector<std::string> &args) noexcept {
+  if (args.empty()) {
+    return -1;
+  }
+  std::vector<char *> argv;
+  argv.reserve(args.size() + 1);
+  for (const auto &a : args) {
+    argv.push_back(const_cast<char *>(a.c_str()));
+  }
+  argv.push_back(nullptr);
+
+  pid_t pid = -1;
+  const int rc = ::posix_spawnp(&pid, argv[0], nullptr, nullptr, argv.data(),
+                                get_environ());
+  if (rc != 0) {
+    return -1;
+  }
+  return pid;
+}
+
+[[nodiscard]] bool pack_bfmo1(const std::vector<fs::path> &obj_paths,
+                              const fs::path &out_path) {
+  std::ofstream out{out_path, std::ios::binary | std::ios::trunc};
+  if (!out) {
+    return false;
+  }
+  const std::string header = std::format("BFMO1 {}\n", obj_paths.size());
+  out.write(header.data(), static_cast<std::streamsize>(header.size()));
+  for (const auto &p : obj_paths) {
+    const std::string bytes = read_source_file(p.string());
+    const std::string sz_line = std::format("{}\n", bytes.size());
+    out.write(sz_line.data(), static_cast<std::streamsize>(sz_line.size()));
+    if (!bytes.empty()) {
+      out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    if (!out) {
+      return false;
+    }
+  }
+  out.flush();
+  return static_cast<bool>(out);
+}
+
+[[nodiscard]] std::string format_argv(const std::vector<std::string> &args) {
+  std::string res;
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    if (i != 0) {
+      res += ' ';
+    }
+    res += args[i];
+  }
+  return res;
+}
+
 } // namespace
 
 export namespace bf {
 
 struct Toolchain {
-  std::string cc;     // Команда вызова компилятора (готовая для shell)
-  std::string cc_raw; // Исходная строка (BF_CC или "clang")
+  std::vector<std::string> cc_argv; // Команда компилятора (аргументы argv)
+  std::string cc_raw;               // Исходная строка (BF_CC или "clang")
   std::string flags;
   std::filesystem::path dir;
   const char *ext{".so"};
   std::string cc_id; // Канонический путь компилятора для ключа кэша
 };
 
+struct CompileJob {
+  std::vector<std::string> argv;
+  std::filesystem::path obj_out;
+};
+
 struct BuildPlan {
   std::string lib; // Итоговый путь в кэше
   bool cached{false};
-  std::string cmd; // Команда сборки (пишет в tmp)
+  bool parallel{false};
+  std::vector<CompileJob> jobs;
   std::filesystem::path src;
   std::filesystem::path tmp;
   std::vector<std::filesystem::path>
@@ -93,17 +250,15 @@ struct BuildPlan {
 [[nodiscard]] std::filesystem::path resolve_cc(const std::string_view cc) {
   namespace fs = std::filesystem;
   fs::path found;
-  // Сначала проверяем целиком (на случай пути к компилятору с пробелами).
   const std::string whole{cc};
-  if (::access(whole.c_str(), X_OK) == 0) {
-    struct stat st{};
-    if (::stat(whole.c_str(), &st) == 0 && !S_ISDIR(st.st_mode)) {
-      found = fs::path{whole};
-    }
+  if (is_executable_file(whole)) {
+    found = fs::path{whole};
   }
   if (found.empty()) {
-    const std::size_t sp = cc.find(' ');
-    found = find_in_path(cc.substr(0, sp));
+    const std::vector<std::string> parts = split_args(cc);
+    if (!parts.empty()) {
+      found = find_in_path(parts[0]);
+    }
   }
   if (found.empty()) {
     return {};
@@ -135,19 +290,19 @@ struct BuildPlan {
           .transform([](const std::string &s) { return fs::path{s}; })
           .value_or(fs::temp_directory_path() / "bf_native_cache");
 
-  // Если BF_CC — прямой путь с пробелами, экранируем его для shell.
-  std::string cc_cmd = cc_raw;
-  if (cc_raw.find(' ') != std::string::npos &&
-      ::access(cc_raw.c_str(), X_OK) == 0) {
-    struct stat st{};
-    if (::stat(cc_raw.c_str(), &st) == 0 && !S_ISDIR(st.st_mode)) {
-      cc_cmd = shell_quote(cc_raw);
-    }
+  std::vector<std::string> cc_argv;
+  if (is_executable_file(cc_raw)) {
+    cc_argv.push_back(cc_raw);
+  } else {
+    cc_argv = split_args(cc_raw);
+  }
+  if (cc_argv.empty()) {
+    throw std::runtime_error{"Empty BF_CC compiler command"};
   }
 
   const fs::path cc_real = resolve_cc(cc_raw);
   Toolchain tc{
-      .cc = std::move(cc_cmd),
+      .cc_argv = std::move(cc_argv),
       .cc_raw = cc_raw,
       .flags = flags_base + " -fno-finite-loops",
       .dir = cache_dir,
@@ -177,22 +332,43 @@ struct BuildPlan {
 #endif
 }
 
-[[nodiscard]] std::string find_profdata(const std::string_view cc_raw) {
+[[nodiscard]] std::vector<std::string>
+find_profdata_argv(const std::string_view cc_raw) {
   namespace fs = std::filesystem;
   if (const auto custom = env_get("BF_PROFDATA"); custom && !custom->empty()) {
-    return shell_quote(*custom);
+    if (is_executable_file(*custom)) {
+      return {*custom};
+    }
+    return split_args(*custom);
   }
   if (const fs::path real = resolve_cc(cc_raw); !real.empty()) {
     if (const fs::path sib = real.parent_path() / "llvm-profdata";
-        ::access(sib.c_str(), X_OK) == 0) {
-      return shell_quote(sib.string());
+        is_executable_file(sib.string())) {
+      return {sib.string()};
     }
   }
 #ifdef __APPLE__
-  return "xcrun llvm-profdata";
+  return {"xcrun", "llvm-profdata"};
 #else
-  return "llvm-profdata";
+  return {"llvm-profdata"};
 #endif
+}
+
+[[nodiscard]] bool merge_profdata(const Toolchain &tc,
+                                  const std::filesystem::path &raw,
+                                  const std::filesystem::path &out) noexcept {
+  std::vector<std::string> argv = find_profdata_argv(tc.cc_raw);
+  if (argv.empty()) {
+    return false;
+  }
+  argv.emplace_back("merge");
+  argv.emplace_back("-output=" + out.string());
+  argv.emplace_back(raw.string());
+  const pid_t pid = spawn_argv(argv);
+  if (pid < 0) {
+    return false;
+  }
+  return wait_child_ok(pid);
 }
 
 [[nodiscard]] std::filesystem::path
@@ -206,7 +382,7 @@ pgo_profile_path(const std::string_view prog, const Config &cfg,
   h.update_field(tc.cc_id);
   h.update_field(tc.flags);
   h.update_field(base_cfg.tag());
-  h.update_field("pgo-v4");
+  h.update_field("pgo-v5");
   return tc.dir / ("bf_" + h.hex() + ".profdata");
 }
 
@@ -216,7 +392,7 @@ pgo_profile_path(const std::string_view prog, const Config &cfg,
   h.update_field(prog);
   h.update_field(tc.cc_id);
   h.update_field(tc.flags);
-  h.update_field("tune-v2");
+  h.update_field("tune-v3");
   return tc.dir / ("bf_" + h.hex() + ".tune");
 }
 
@@ -241,7 +417,20 @@ plan_build(const std::string_view program, const Config &cfg,
   namespace fs = std::filesystem;
   const Toolchain tc = get_toolchain();
 
-  std::string pgo_flags;
+  std::vector<std::string> base_argv = tc.cc_argv;
+  {
+    const auto f_args = split_args(tc.flags);
+    base_argv.insert(base_argv.end(), f_args.begin(), f_args.end());
+  }
+  {
+    const auto e_args = split_args(extra);
+    base_argv.insert(base_argv.end(), e_args.begin(), e_args.end());
+  }
+  {
+    const auto c_args = split_args(cfg.flags());
+    base_argv.insert(base_argv.end(), c_args.begin(), c_args.end());
+  }
+
   std::string pgo_fp;
   if (cfg.pgo != 0) {
     const fs::path prof = pgo_profile_path(program, cfg, tc);
@@ -249,12 +438,11 @@ plan_build(const std::string_view program, const Config &cfg,
       throw std::runtime_error{
           std::format("PGO profile missing: {}", prof.string())};
     }
-    pgo_flags = " -fprofile-use=" + shell_quote(prof.string());
+    base_argv.push_back("-fprofile-use=" + prof.string());
     pgo_fp = file_fingerprint(prof);
   }
 
-  const std::string all_extra =
-      std::format("{} {}{}", extra, cfg.flags(), pgo_flags);
+  const std::string all_extra = std::format("{} {}", extra, cfg.flags());
 
   Hasher h;
   h.update_field(program);
@@ -264,7 +452,7 @@ plan_build(const std::string_view program, const Config &cfg,
   h.update_field(pgo_fp);
   h.update_field(tag);
   h.update_field(cfg.tag());
-  h.update_field("codegen-v22");
+  h.update_field("codegen-v23");
   const std::string key = h.hex();
 
   const bool obj = obj_mode_enabled(tc, cfg, extra);
@@ -296,22 +484,26 @@ plan_build(const std::string_view program, const Config &cfg,
 
   if (units.empty()) {
     write_file_exact(plan.src, c_source);
-    plan.cmd = std::format("{} {} {}{} {} -o {}", tc.cc, tc.flags, all_extra,
-                           obj ? " -c -fPIC -w -x c" : " -fPIC -shared -w -x c",
-                           shell_quote(plan.src.string()),
-                           shell_quote(plan.tmp.string()));
+    std::vector<std::string> argv = base_argv;
+    if (obj) {
+      argv.emplace_back("-c");
+      argv.emplace_back("-fPIC");
+    } else {
+      argv.emplace_back("-fPIC");
+      argv.emplace_back("-shared");
+    }
+    argv.emplace_back("-w");
+    argv.emplace_back("-x");
+    argv.emplace_back("c");
+    argv.push_back(plan.src.string());
+    argv.emplace_back("-o");
+    argv.push_back(plan.tmp.string());
+    plan.jobs.push_back({.argv = std::move(argv), .obj_out = plan.tmp});
     return plan;
   }
 
-  // Параллельная сборка: каждый модуль компилируется своим clang-процессом,
-  // затем объекты упаковываются в контейнер "BFMO1 <count>\n".
-  const std::string cc = std::format("{} {} {} -c -fPIC -fno-common -w -x c ",
-                                     tc.cc, tc.flags, all_extra);
-  std::string cmd = "(";
-  std::string waits;
-  std::string objs;
-  std::string rm_list;
-
+  plan.parallel = true;
+  plan.jobs.reserve(units.size());
   for (std::size_t i = 0; i < units.size(); ++i) {
     const fs::path src =
         i == 0 ? plan.src : tc.dir / std::format("bf_{}_{}.u{}.c", key, pid, i);
@@ -319,75 +511,118 @@ plan_build(const std::string_view program, const Config &cfg,
         tc.dir / std::format("bf_{}_{}.u{}.tmp.o", key, pid, i);
     write_file_exact(src, units[i]);
 
-    cmd += std::format("{}{} -o {} & p{}=$!; ", cc, shell_quote(src.string()),
-                       shell_quote(obj_path.string()), i);
-    waits += std::format("wait $p{} || r=1; ", i);
-    objs += " " + shell_quote(obj_path.string());
-    rm_list +=
-        " " + shell_quote(src.string()) + " " + shell_quote(obj_path.string());
+    std::vector<std::string> argv = base_argv;
+    argv.emplace_back("-c");
+    argv.emplace_back("-fPIC");
+    argv.emplace_back("-fno-common");
+    argv.emplace_back("-w");
+    argv.emplace_back("-x");
+    argv.emplace_back("c");
+    argv.push_back(src.string());
+    argv.emplace_back("-o");
+    argv.push_back(obj_path.string());
+
+    plan.jobs.push_back({.argv = std::move(argv), .obj_out = obj_path});
     if (i != 0) {
       plan.junk.push_back(src);
     }
     plan.junk.push_back(obj_path);
   }
-
-  cmd += std::format(
-      "r=0; {}if [ $r = 0 ]; then {{ printf 'BFMO1 {}\\n'; "
-      "for f in{}; do printf '%s\\n' \"$(wc -c < \"$f\" | tr -d ' ')\"; "
-      "cat \"$f\"; done; }} > {} || r=1; fi; rm -f{}; exit $r )",
-      waits, units.size(), objs, shell_quote(plan.tmp.string()), rm_list);
-  plan.cmd = std::move(cmd);
   return plan;
+}
+
+[[nodiscard]] bool execute_plan(const BuildPlan &plan) noexcept {
+  bool ok = true;
+  if (!plan.parallel) {
+    if (plan.jobs.size() != 1) {
+      ok = false;
+    } else {
+      const pid_t pid = spawn_argv(plan.jobs[0].argv);
+      ok = (pid >= 0) && wait_child_ok(pid);
+    }
+  } else {
+    std::vector<pid_t> pids;
+    pids.reserve(plan.jobs.size());
+    std::vector<fs::path> objs;
+    objs.reserve(plan.jobs.size());
+
+    for (const auto &job : plan.jobs) {
+      const pid_t pid = spawn_argv(job.argv);
+      if (pid < 0) {
+        ok = false;
+      } else {
+        pids.push_back(pid);
+        objs.push_back(job.obj_out);
+      }
+    }
+    for (const pid_t pid : pids) {
+      if (!wait_child_ok(pid)) {
+        ok = false;
+      }
+    }
+    if (ok) {
+      try {
+        ok = pack_bfmo1(objs, plan.tmp);
+      } catch (...) {
+        ok = false;
+      }
+    }
+  }
+
+  std::error_code ec;
+  if (!plan.src.empty()) {
+    fs::remove(plan.src, ec);
+  }
+  for (const auto &f : plan.junk) {
+    fs::remove(f, ec);
+  }
+
+  if (!ok) {
+    if (!plan.tmp.empty()) {
+      fs::remove(plan.tmp, ec);
+    }
+    return false;
+  }
+
+  fs::rename(plan.tmp, plan.lib, ec);
+  if (ec) {
+    fs::remove(plan.tmp, ec);
+    return false;
+  }
+  return true;
 }
 
 [[nodiscard]] std::string build_library(const std::string_view program,
                                         const Config &cfg, const bool no_cache,
                                         bool &no_parallel,
                                         const std::string_view extra = {},
-                                        const std::string_view tag = {}) {
-  const BuildPlan plan =
-      plan_build(program, cfg, no_cache, no_parallel, extra, tag);
+                                        const std::string_view tag = {},
+                                        const ProgramIr *prebuilt = nullptr) {
+  const BuildPlan plan = plan_build(program, cfg, no_cache, no_parallel, extra,
+                                    tag, prebuilt, true);
   if (plan.cached) {
     return plan.lib;
   }
 
-  const int rc = std::system(plan.cmd.c_str());
-  std::error_code ec;
-  std::filesystem::remove(plan.src, ec);
-  for (const auto &f : plan.junk) {
-    std::filesystem::remove(f, ec);
-  }
-
-  if (rc != 0) {
-    std::filesystem::remove(plan.tmp, ec);
-    if (!plan.junk.empty() && !no_parallel) {
+  if (!execute_plan(plan)) {
+    if (plan.parallel && !no_parallel) {
       no_parallel = true;
-      return build_library(program, cfg, no_cache, no_parallel, extra, tag);
+      return build_library(program, cfg, no_cache, no_parallel, extra, tag,
+                           prebuilt);
     }
+    const std::string cmd_desc = plan.jobs.empty()
+                                     ? std::string{"<empty>"}
+                                     : format_argv(plan.jobs[0].argv);
     throw std::runtime_error{
-        std::format("Compilation failed (command: {})", plan.cmd)};
+        std::format("Compilation failed (command: {})", cmd_desc)};
   }
 
-  std::filesystem::rename(plan.tmp, plan.lib);
   return plan.lib;
 }
 
 [[nodiscard]] pid_t
 spawn_compile(const BuildPlan &plan,
               const std::filesystem::path &marker_to_remove = {}) {
-  const std::string tmp = shell_quote(plan.tmp.string());
-  std::string cleanup = " " + shell_quote(plan.src.string()) + " " + tmp;
-  for (const auto &f : plan.junk) {
-    cleanup += " " + shell_quote(f.string());
-  }
-  if (!marker_to_remove.empty()) {
-    cleanup += " " + shell_quote(marker_to_remove.string());
-  }
-
-  const std::string cmd = std::format(
-      "if {}; then mv -f {} {}; s=$?; else s=1; fi; rm -f{}; exit $s", plan.cmd,
-      tmp, shell_quote(plan.lib), cleanup);
-
   const pid_t pid = ::fork();
   if (pid < 0) {
     return -1;
@@ -403,8 +638,18 @@ spawn_compile(const BuildPlan &plan,
         ::close(dn);
       }
     }
-    ::execl("/bin/sh", "sh", "-c", cmd.c_str(), static_cast<char *>(nullptr));
-    ::_exit(127);
+    bool ok = false;
+    try {
+      ok = execute_plan(plan);
+    } catch (...) {
+      remove_plan_files(plan);
+      ok = false;
+    }
+    if (!marker_to_remove.empty()) {
+      std::error_code ec;
+      fs::remove(marker_to_remove, ec);
+    }
+    ::_exit(ok ? 0 : 1);
   }
   ::setpgid(pid, pid);
   return pid;

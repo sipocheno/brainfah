@@ -2,6 +2,7 @@ module;
 
 #include <cstdio>
 #include <dlfcn.h>
+#include <errno.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -80,6 +81,28 @@ using namespace bf;
 
 constexpr std::uint64_t MAX_REGION_BYTES{512ULL << 20};
 
+class ScopedJitWrite {
+  bool active_{false};
+
+public:
+  explicit ScopedJitWrite(const bool active) noexcept : active_{active} {
+    if (active_) {
+      pthread_jit_write_protect_np(0);
+    }
+  }
+  ~ScopedJitWrite() { lock(); }
+
+  ScopedJitWrite(const ScopedJitWrite &) = delete;
+  ScopedJitWrite &operator=(const ScopedJitWrite &) = delete;
+
+  void lock() noexcept {
+    if (active_) {
+      pthread_jit_write_protect_np(1);
+      active_ = false;
+    }
+  }
+};
+
 struct Section {
   std::uint64_t addr{};
   std::uint64_t size{};
@@ -157,12 +180,45 @@ template <class T> void wr(unsigned char *p, const T v) noexcept {
   return checked_add(v, a - rem);
 }
 
-[[nodiscard]] std::string cstr(const unsigned char *p, const std::size_t max) {
+[[nodiscard]] std::string_view cstr_view(const unsigned char *p,
+                                         const std::size_t max) noexcept {
   std::size_t n = 0;
   while (n < max && p[n] != 0) {
     ++n;
   }
   return {reinterpret_cast<const char *>(p), n};
+}
+
+[[nodiscard]] std::string cstr(const unsigned char *p, const std::size_t max) {
+  return std::string{cstr_view(p, max)};
+}
+
+[[nodiscard]] std::uint64_t resolve_external_symbol(std::string_view name) {
+  if (!name.empty() && name.front() == '_') {
+    name.remove_prefix(1);
+  }
+  if (name == "write") {
+    return reinterpret_cast<std::uint64_t>(&::write);
+  }
+  if (name == "isatty") {
+    return reinterpret_cast<std::uint64_t>(&::isatty);
+  }
+  if (name == "__error") {
+    return reinterpret_cast<std::uint64_t>(&::__error);
+  }
+
+  static std::unordered_map<std::string, std::uint64_t> cache;
+  const std::string key{name};
+  if (const auto it = cache.find(key); it != cache.end()) {
+    return it->second;
+  }
+  void *a = ::dlsym(RTLD_DEFAULT, key.c_str());
+  if (a == nullptr) {
+    fail("unresolved symbol " + key);
+  }
+  const auto addr = reinterpret_cast<std::uint64_t>(a);
+  cache.emplace(key, addr);
+  return addr;
 }
 
 // jit=true: MAP_JIT для кода (+ RW рядом для данных);
@@ -279,6 +335,34 @@ template <class T> void wr(unsigned char *p, const T v) noexcept {
     fail("no code");
   }
 
+  // Точный подсчёт слотов под внешние переходы и GOT.
+  std::vector<std::uint8_t> needs_slot(syms.size(), 0U);
+  std::uint64_t stub_count = 0;
+  for (const auto &s : secs) {
+    if (s.kind == 0 || s.nreloc == 0) {
+      continue;
+    }
+    if (!range_ok(s.reloff, checked_mul(s.nreloc, 8u), fsz)) {
+      fail("relocations out of file");
+    }
+    for (std::uint32_t r = 0; r < s.nreloc; ++r) {
+      const unsigned char *rp = d + s.reloff + std::uint64_t{r} * 8u;
+      const auto info = rd<std::uint32_t>(rp + 4);
+      const std::uint32_t symnum = info & 0xffffffu;
+      const bool ext = ((info >> 27U) & 1u) != 0;
+      const std::uint32_t type = info >> 28U;
+      if (ext && symnum < syms.size()) {
+        const bool is_def = (syms[symnum].type & 0x0eu) == 0x0eu;
+        if ((type == 2u && !is_def) || type == 5u || type == 6u) {
+          if (needs_slot[symnum] == 0U) {
+            needs_slot[symnum] = 1U;
+            ++stub_count;
+          }
+        }
+      }
+    }
+  }
+
   const long raw_pg = ::sysconf(_SC_PAGESIZE);
   if (raw_pg <= 0) {
     fail("invalid page size");
@@ -287,7 +371,7 @@ template <class T> void wr(unsigned char *p, const T v) noexcept {
   const std::uint64_t tbase = (tmin / pg) * pg;
   const std::uint64_t text_len = round_up(tmax - tbase, 16u);
   const std::uint64_t stub_off = text_len;
-  const std::uint64_t stub_bytes = checked_mul(syms.size(), 32u);
+  const std::uint64_t stub_bytes = checked_mul(stub_count, 32u);
   const std::uint64_t csize = round_up(checked_add(stub_off, stub_bytes), pg);
   const bool has_data = dmin != ~0ULL;
   const std::uint64_t dbase = has_data ? (dmin / pg) * pg : 0;
@@ -302,21 +386,22 @@ template <class T> void wr(unsigned char *p, const T v) noexcept {
   unsigned char *code = nullptr;
   unsigned char *data = nullptr;
   if (jit) {
-    void *m = ::mmap(nullptr, csize, PROT_READ | PROT_WRITE | PROT_EXEC,
+    void *m = ::mmap(nullptr, static_cast<std::size_t>(csize),
+                     PROT_READ | PROT_WRITE | PROT_EXEC,
                      MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
     if (m == MAP_FAILED) {
       fail("mmap(MAP_JIT) failed");
     }
-    entry.mappings.emplace_back(m, csize);
+    entry.mappings.emplace_back(m, static_cast<std::size_t>(csize));
     code = entry.mappings.back().bytes();
 
     if (dsize > 0) {
-      void *dm = ::mmap(code + csize, dsize, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANON, -1, 0);
+      void *dm = ::mmap(code + csize, static_cast<std::size_t>(dsize),
+                        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
       if (dm == MAP_FAILED) {
         fail("mmap(data) failed");
       }
-      entry.mappings.emplace_back(dm, dsize);
+      entry.mappings.emplace_back(dm, static_cast<std::size_t>(dsize));
       data = entry.mappings.back().bytes();
 
       const auto a = reinterpret_cast<std::uintptr_t>(code);
@@ -331,25 +416,22 @@ template <class T> void wr(unsigned char *p, const T v) noexcept {
     }
   } else {
     const std::uint64_t map_total = checked_add(csize, dsize);
-    void *m = ::mmap(nullptr, map_total, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANON, -1, 0);
+    void *m = ::mmap(nullptr, static_cast<std::size_t>(map_total),
+                     PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (m == MAP_FAILED) {
       fail("mmap failed");
     }
-    entry.mappings.emplace_back(m, map_total);
+    entry.mappings.emplace_back(m, static_cast<std::size_t>(map_total));
     code = entry.mappings.back().bytes();
     data = dsize > 0 ? code + csize : nullptr;
   }
 
-  std::vector<unsigned char> cstage(csize, 0);
-  std::vector<unsigned char> dstage(dsize, 0);
-
   const auto sec_ptr = [&](const Section &s,
                            const std::uint64_t off_in_sec) -> unsigned char * {
     if (s.kind == 1) {
-      return cstage.data() + (s.addr - tbase) + off_in_sec;
+      return code + (s.addr - tbase) + off_in_sec;
     }
-    return dstage.data() + (s.addr - dbase) + off_in_sec;
+    return data + (s.addr - dbase) + off_in_sec;
   };
   const auto sec_new = [&](const Section &s) -> std::uint64_t {
     if (s.kind == 1) {
@@ -358,26 +440,15 @@ template <class T> void wr(unsigned char *p, const T v) noexcept {
     return reinterpret_cast<std::uint64_t>(data) + (s.addr - dbase);
   };
 
-  for (const auto &s : secs) {
-    if (s.kind == 0 || s.size == 0) {
-      continue;
-    }
-    const std::uint32_t type = s.flags & 0xffu;
-    if (type == 1u || type == 0xcu) {
-      continue; // zero-fill
-    }
-    std::memcpy(sec_ptr(s, 0), d + s.off, s.size);
-  }
-
   // Слоты символов: 32 байта = [ldr x16,#16 ; br x16 ; pad ; 8-байтный адрес].
   std::vector<std::int64_t> slot(syms.size(), -1);
   std::uint64_t nslots = 0;
 
-  const auto strtab_name = [&](const Sym &y) -> std::string {
+  const auto strtab_view = [&](const Sym &y) -> std::string_view {
     if (y.strx >= strsize) {
       fail("bad string index");
     }
-    return cstr(d + stroff + y.strx, strsize - y.strx);
+    return cstr_view(d + stroff + y.strx, strsize - y.strx);
   };
 
   const auto sym_addr = [&](const std::size_t i) -> std::uint64_t {
@@ -400,23 +471,18 @@ template <class T> void wr(unsigned char *p, const T v) noexcept {
       return sec_new(s) + (y.value - s.addr);
     }
     if (t == 0 && y.value == 0) {
-      std::string n = strtab_name(y);
-      if (!n.empty() && n[0] == '_') {
-        n.erase(0, 1);
-      }
-      void *a = ::dlsym(RTLD_DEFAULT, n.c_str());
-      if (a == nullptr) {
-        fail("unresolved symbol " + n);
-      }
-      return reinterpret_cast<std::uint64_t>(a);
+      return resolve_external_symbol(strtab_view(y));
     }
     fail("unsupported symbol type");
   };
 
   const auto slot_of = [&](const std::size_t i) -> std::uint64_t {
     if (slot[i] < 0) {
+      if (nslots >= stub_count) {
+        fail("stub table overflow");
+      }
       const std::uint64_t off = stub_off + nslots++ * 32u;
-      unsigned char *q = cstage.data() + off;
+      unsigned char *q = code + off;
       wr<std::uint32_t>(q, 0x58000090u);     // ldr x16, #16
       wr<std::uint32_t>(q + 4, 0xd61f0200u); // br x16
       wr<std::uint64_t>(q + 16, sym_addr(i));
@@ -468,181 +534,249 @@ template <class T> void wr(unsigned char *p, const T v) noexcept {
     wr(loc, ins);
   };
 
-  for (const auto &s : secs) {
-    if (s.kind == 0 || s.nreloc == 0) {
-      continue;
-    }
-    if (!range_ok(s.reloff, checked_mul(s.nreloc, 8u), fsz)) {
-      fail("relocations out of file");
-    }
-    std::int64_t addend = 0;
-    bool have_addend = false;
+  {
+    ScopedJitWrite jit_write{jit};
 
-    for (std::uint32_t r = 0; r < s.nreloc; ++r) {
-      const unsigned char *rp = d + s.reloff + std::uint64_t{r} * 8u;
-      const auto raddr = rd<std::int32_t>(rp);
-      const auto info = rd<std::uint32_t>(rp + 4);
-      if (raddr < 0) {
-        fail("scattered relocation");
-      }
-      const std::uint32_t symnum = info & 0xffffffu;
-      const bool ext = ((info >> 27U) & 1u) != 0;
-      const std::uint32_t len = (info >> 25U) & 3u;
-      const std::uint32_t type = info >> 28U;
-
-      if (type == 10u) { // ARM64_RELOC_ADDEND
-        addend = static_cast<std::int64_t>(
-            static_cast<std::int32_t>(symnum << 8U) >> 8);
-        have_addend = true;
+    for (const auto &s : secs) {
+      if (s.kind == 0 || s.size == 0) {
         continue;
       }
-
-      const auto raddr_u = static_cast<std::uint64_t>(raddr);
-      const std::uint64_t width = (len == 3u) ? 8u : 4u;
-      if (!range_ok(raddr_u, width, s.size)) {
-        fail("reloc outside section");
+      const std::uint32_t type = s.flags & 0xffu;
+      if (type == 1u || type == 0xcu) {
+        continue; // MAP_ANON уже обнулён ОС
       }
-      if (type != 0u && (raddr_u & 3u) != 0) {
-        fail("unaligned instruction relocation");
+      std::memcpy(sec_ptr(s, 0), d + s.off, static_cast<std::size_t>(s.size));
+    }
+
+    for (const auto &s : secs) {
+      if (s.kind == 0 || s.nreloc == 0) {
+        continue;
       }
+      std::int64_t addend = 0;
+      bool have_addend = false;
+      bool sub_pending = false;
+      std::uint64_t sub_raddr = 0;
+      std::uint32_t sub_len = 0;
+      std::uint64_t sub_val = 0;
 
-      unsigned char *loc = sec_ptr(s, raddr_u);
-      const std::uint64_t P = sec_new(s) + raddr_u;
-      const std::int64_t add = have_addend ? addend : 0;
-      const bool had = have_addend;
-      have_addend = false;
-      addend = 0;
+      for (std::uint32_t r = 0; r < s.nreloc; ++r) {
+        const unsigned char *rp = d + s.reloff + std::uint64_t{r} * 8u;
+        const auto raddr = rd<std::int32_t>(rp);
+        const auto info = rd<std::uint32_t>(rp + 4);
+        if (raddr < 0) {
+          fail("scattered relocation");
+        }
+        const std::uint32_t symnum = info & 0xffffffu;
+        const bool ext = ((info >> 27U) & 1u) != 0;
+        const std::uint32_t len = (info >> 25U) & 3u;
+        const std::uint32_t type = info >> 28U;
 
-      const Section *tsec = nullptr;
-      std::uint64_t S = 0;
-      if (ext) {
-        if (symnum >= syms.size()) {
-          fail("bad symbol index");
+        if (type == 10u) { // ARM64_RELOC_ADDEND
+          if (sub_pending) {
+            fail("addend inside subtractor pair");
+          }
+          addend = static_cast<std::int64_t>(
+              static_cast<std::int32_t>(symnum << 8U) >> 8);
+          have_addend = true;
+          continue;
         }
-      } else {
-        if (symnum == 0 || symnum > secs.size()) {
-          fail("bad section ordinal");
-        }
-        tsec = &secs[symnum - 1u];
-        if (tsec->kind == 0) {
-          fail("reloc targets skipped section");
-        }
-        S = sec_new(*tsec);
-      }
 
-      const auto defined = [&](const std::size_t idx) noexcept {
-        return (syms[idx].type & 0x0eu) == 0x0eu;
-      };
+        const auto raddr_u = static_cast<std::uint64_t>(raddr);
+        const std::uint64_t width = (len == 3u) ? 8u : 4u;
+        if (!range_ok(raddr_u, width, s.size)) {
+          fail("reloc outside section");
+        }
+        if (type != 0u && type != 1u && (raddr_u & 3u) != 0) {
+          fail("unaligned instruction relocation");
+        }
 
-      switch (type) {
-      case 0u: { // ARM64_RELOC_UNSIGNED
-        if (len != 3u) {
-          fail("unsupported pointer width");
-        }
-        if (had && add != 0) {
-          fail("unexpected addend for unsigned relocation");
-        }
-        const auto cur_v = rd<std::uint64_t>(loc);
+        unsigned char *loc = sec_ptr(s, raddr_u);
+        const std::uint64_t P = sec_new(s) + raddr_u;
+        const std::int64_t add = have_addend ? addend : 0;
+        const bool had = have_addend;
+        have_addend = false;
+        addend = 0;
+
+        const Section *tsec = nullptr;
+        std::uint64_t S = 0;
         if (ext) {
-          wr<std::uint64_t>(loc, sym_addr(symnum) + cur_v);
+          if (symnum >= syms.size()) {
+            fail("bad symbol index");
+          }
         } else {
-          wr<std::uint64_t>(loc, cur_v + (S - tsec->addr));
+          if (symnum == 0 || symnum > secs.size()) {
+            fail("bad section ordinal");
+          }
+          tsec = &secs[symnum - 1u];
+          if (tsec->kind == 0) {
+            fail("reloc targets skipped section");
+          }
+          S = sec_new(*tsec);
         }
-        break;
-      }
-      case 2u: { // ARM64_RELOC_BRANCH26
-        if (s.kind != 1) {
-          fail("branch in data section");
+
+        const auto defined = [&](const std::size_t idx) noexcept {
+          return (syms[idx].type & 0x0eu) == 0x0eu;
+        };
+
+        if (sub_pending) {
+          if (type != 0u || raddr_u != sub_raddr || len != sub_len || !ext ||
+              had) {
+            fail("malformed subtractor relocation pair");
+          }
+          const std::uint64_t minuend = sym_addr(symnum);
+          const std::uint64_t diff_u = minuend - sub_val;
+          if (len == 3u) {
+            wr<std::uint64_t>(loc, diff_u + rd<std::uint64_t>(loc));
+          } else {
+            const std::int64_t v =
+                static_cast<std::int64_t>(diff_u) +
+                static_cast<std::int64_t>(rd<std::int32_t>(loc));
+            if (v < std::numeric_limits<std::int32_t>::min() ||
+                v > static_cast<std::int64_t>(
+                        std::numeric_limits<std::uint32_t>::max())) {
+              fail("32-bit subtractor relocation overflow");
+            }
+            wr<std::uint32_t>(loc, static_cast<std::uint32_t>(v));
+          }
+          sub_pending = false;
+          continue;
         }
-        std::uint64_t T = 0;
-        if (ext) {
-          if (defined(symnum)) {
+
+        switch (type) {
+        case 0u: { // ARM64_RELOC_UNSIGNED
+          if (len != 3u) {
+            fail("unsupported pointer width");
+          }
+          if (had && add != 0) {
+            fail("unexpected addend for unsigned relocation");
+          }
+          const auto cur_v = rd<std::uint64_t>(loc);
+          if (ext) {
+            wr<std::uint64_t>(loc, sym_addr(symnum) + cur_v);
+          } else {
+            wr<std::uint64_t>(loc, cur_v + (S - tsec->addr));
+          }
+          break;
+        }
+        case 1u: { // ARM64_RELOC_SUBTRACTOR
+          if ((len != 2u && len != 3u) || !ext || had || !defined(symnum)) {
+            fail("unsupported subtractor relocation");
+          }
+          sub_pending = true;
+          sub_raddr = raddr_u;
+          sub_len = len;
+          sub_val = sym_addr(symnum);
+          break;
+        }
+        case 2u: { // ARM64_RELOC_BRANCH26
+          if (s.kind != 1) {
+            fail("branch in data section");
+          }
+          std::uint64_t T = 0;
+          if (ext) {
+            if (defined(symnum)) {
+              T = sym_addr(symnum) + static_cast<std::uint64_t>(add);
+            } else {
+              if (had && add != 0) {
+                fail("non-zero addend on external branch");
+              }
+              T = code_abs(slot_of(symnum));
+            }
+          } else {
+            if ((rd<std::uint32_t>(loc) & 0x03ffffffu) != 0) {
+              fail("nonzero embedded branch offset");
+            }
+            T = S + static_cast<std::uint64_t>(add);
+          }
+          const std::int64_t dd = static_cast<std::int64_t>(T - P);
+          if ((dd & 3) != 0 || dd < -(1LL << 27) || dd >= (1LL << 27)) {
+            fail("branch out of range");
+          }
+          auto ins = rd<std::uint32_t>(loc);
+          if ((ins & 0x7c000000u) != 0x14000000u) {
+            fail("expected b/bl");
+          }
+          ins = (ins & 0xfc000000u) |
+                (static_cast<std::uint32_t>(dd >> 2) & 0x03ffffffu);
+          wr(loc, ins);
+          break;
+        }
+        case 3u:   // ARM64_RELOC_PAGE21
+        case 4u: { // ARM64_RELOC_PAGEOFF12
+          std::uint64_t T = 0;
+          if (ext) {
+            if (!defined(symnum)) {
+              fail("direct reference to undefined data symbol");
+            }
             T = sym_addr(symnum) + static_cast<std::uint64_t>(add);
           } else {
-            if (had && add != 0) {
-              fail("non-zero addend on external branch");
+            const auto ins0 = rd<std::uint32_t>(loc);
+            if (type == 3u ? (ins0 & 0x60ffffe0u) != 0
+                           : (ins0 & (0xfffu << 10U)) != 0) {
+              fail("nonzero embedded page offset");
             }
-            T = code_abs(slot_of(symnum));
+            T = S + static_cast<std::uint64_t>(add);
           }
-        } else {
-          if ((rd<std::uint32_t>(loc) & 0x03ffffffu) != 0) {
-            fail("nonzero embedded branch offset");
+          if (type == 3u) {
+            patch_adrp(loc, P, T);
+          } else {
+            patch_pageoff(loc, T);
           }
-          T = S + static_cast<std::uint64_t>(add);
+          break;
         }
-        const std::int64_t dd = static_cast<std::int64_t>(T - P);
-        if ((dd & 3) != 0 || dd < -(1LL << 27) || dd >= (1LL << 27)) {
-          fail("branch out of range");
+        case 5u:   // ARM64_RELOC_GOT_LOAD_PAGE21
+        case 6u: { // ARM64_RELOC_GOT_LOAD_PAGEOFF12
+          if (!ext) {
+            fail("non-extern GOT relocation");
+          }
+          if (had && add != 0) {
+            fail("non-zero addend on GOT relocation");
+          }
+          const std::uint64_t G = code_abs(slot_of(symnum) + 16u);
+          if (type == 5u) {
+            patch_adrp(loc, P, G);
+          } else {
+            auto ins = rd<std::uint32_t>(loc);
+            if ((ins & 0xffc00000u) != 0xf9400000u) {
+              fail("expected 64-bit ldr for GOT");
+            }
+            if ((G & 7u) != 0) {
+              fail("misaligned GOT slot");
+            }
+            ins = (ins & ~(0xfffu << 10U)) |
+                  ((static_cast<std::uint32_t>(G & 0xfffu) >> 3U) << 10U);
+            wr(loc, ins);
+          }
+          break;
         }
-        auto ins = rd<std::uint32_t>(loc);
-        if ((ins & 0x7c000000u) != 0x14000000u) {
-          fail("expected b/bl");
+        default:
+          fail(std::format("unsupported relocation type {}", type));
         }
-        ins = (ins & 0xfc000000u) |
-              (static_cast<std::uint32_t>(dd >> 2) & 0x03ffffffu);
-        wr(loc, ins);
-        break;
       }
-      case 3u:   // ARM64_RELOC_PAGE21
-      case 4u: { // ARM64_RELOC_PAGEOFF12
-        std::uint64_t T = 0;
-        if (ext) {
-          if (!defined(symnum)) {
-            fail("direct reference to undefined data symbol");
-          }
-          T = sym_addr(symnum) + static_cast<std::uint64_t>(add);
-        } else {
-          const auto ins0 = rd<std::uint32_t>(loc);
-          if (type == 3u ? (ins0 & 0x60ffffe0u) != 0
-                         : (ins0 & (0xfffu << 10U)) != 0) {
-            fail("nonzero embedded page offset");
-          }
-          T = S + static_cast<std::uint64_t>(add);
-        }
-        if (type == 3u) {
-          patch_adrp(loc, P, T);
-        } else {
-          patch_pageoff(loc, T);
-        }
-        break;
-      }
-      case 5u:   // ARM64_RELOC_GOT_LOAD_PAGE21
-      case 6u: { // ARM64_RELOC_GOT_LOAD_PAGEOFF12
-        if (!ext) {
-          fail("non-extern GOT relocation");
-        }
-        if (had && add != 0) {
-          fail("non-zero addend on GOT relocation");
-        }
-        const std::uint64_t G = code_abs(slot_of(symnum) + 16u);
-        if (type == 5u) {
-          patch_adrp(loc, P, G);
-        } else {
-          auto ins = rd<std::uint32_t>(loc);
-          if ((ins & 0xffc00000u) != 0xf9400000u) {
-            fail("expected 64-bit ldr for GOT");
-          }
-          if ((G & 7u) != 0) {
-            fail("misaligned GOT slot");
-          }
-          ins = (ins & ~(0xfffu << 10U)) |
-                ((static_cast<std::uint32_t>(G & 0xfffu) >> 3U) << 10U);
-          wr(loc, ins);
-        }
-        break;
-      }
-      default:
-        fail(std::format("unsupported relocation type {}", type));
+
+      if (sub_pending) {
+        fail("dangling subtractor relocation");
       }
     }
+
+    jit_write.lock();
   }
+
+  if (!jit) {
+    if (::mprotect(code, static_cast<std::size_t>(csize),
+                   PROT_READ | PROT_EXEC) != 0) {
+      fail("mprotect(RX) failed");
+    }
+  }
+  __builtin___clear_cache(reinterpret_cast<char *>(code),
+                          reinterpret_cast<char *>(code + csize));
 
   const auto find_sym = [&](const std::string_view want) -> std::uint64_t {
     for (std::size_t i = 0; i < syms.size(); ++i) {
       if ((syms[i].type & 0xeeu) != 0x0eu) {
         continue; // N_SECT | N_EXT
       }
-      if (strtab_name(syms[i]) == want) {
+      if (strtab_view(syms[i]) == want) {
         return sym_addr(i);
       }
     }
@@ -662,25 +796,6 @@ template <class T> void wr(unsigned char *p, const T v) noexcept {
   entry.flush = reinterpret_cast<FlushFn>(find_sym("_bf_flush_out"));
   entry.set_input = reinterpret_cast<SetInputFn>(find_sym("_bf_set_input"));
 
-  // Публикация кода и данных.
-  if (jit) {
-    if (dsize > 0) {
-      std::memcpy(data, dstage.data(), dsize);
-    }
-    pthread_jit_write_protect_np(0);
-    std::memcpy(code, cstage.data(), csize);
-    pthread_jit_write_protect_np(1);
-  } else {
-    std::memcpy(code, cstage.data(), csize);
-    if (dsize > 0) {
-      std::memcpy(data, dstage.data(), dsize);
-    }
-    if (::mprotect(code, csize, PROT_READ | PROT_EXEC) != 0) {
-      fail("mprotect(RX) failed");
-    }
-  }
-  __builtin___clear_cache(reinterpret_cast<char *>(code),
-                          reinterpret_cast<char *>(code + csize));
   return entry;
 }
 

@@ -163,6 +163,7 @@ public:
 };
 
 using PollFn = bool (*)(void *);
+using RunCtxFn = void (*)(unsigned char *, void *);
 
 } // namespace bf
 
@@ -173,29 +174,6 @@ using namespace bf;
 sigjmp_buf g_fault_env;
 
 extern "C" void on_tape_fault(int) { siglongjmp(g_fault_env, 1); }
-
-[[nodiscard]] bool call_guarded(const RunFn fn, unsigned char *base) {
-  struct sigaction sa{};
-  sa.sa_handler = on_tape_fault;
-  sigemptyset(&sa.sa_mask);
-  sa.sa_flags = SA_NODEFER;
-
-  struct sigaction old_segv{};
-  struct sigaction old_bus{};
-  ::sigaction(SIGSEGV, &sa, &old_segv);
-  ::sigaction(SIGBUS, &sa, &old_bus);
-
-  volatile bool ok = true;
-  if (sigsetjmp(g_fault_env, 1) == 0) {
-    fn(base);
-  } else {
-    ok = false;
-  }
-
-  ::sigaction(SIGSEGV, &old_segv, nullptr);
-  ::sigaction(SIGBUS, &old_bus, nullptr);
-  return ok;
-}
 
 struct InterpState {
   const std::vector<Ir> *code{nullptr};
@@ -259,23 +237,8 @@ struct InterpState {
   }
 };
 
-InterpState *g_interp = nullptr;
-
-class ScopedInterp {
-  InterpState *prev_{nullptr};
-
-public:
-  explicit ScopedInterp(InterpState *state) noexcept : prev_{g_interp} {
-    g_interp = state;
-  }
-  ~ScopedInterp() { g_interp = prev_; }
-
-  ScopedInterp(const ScopedInterp &) = delete;
-  ScopedInterp &operator=(const ScopedInterp &) = delete;
-};
-
-void interp_entry(unsigned char *base) {
-  InterpState &s = *g_interp;
+void interp_entry(unsigned char *base, void *raw_state) {
+  InterpState &s = *static_cast<InterpState *>(raw_state);
   const Ir *const code = s.code->data();
   const Ir *ip = code;
   unsigned char *p = base;
@@ -301,10 +264,11 @@ void interp_entry(unsigned char *base) {
 #endif
 
   static const void *const labels[] = {
-      &&L_Add,       &&L_Set,   &&L_Move,       &&L_Probe,
-      &&L_Out,       &&L_In,    &&L_JumpIfZero, &&L_JumpIfNotZero,
-      &&L_IfNonZero, &&L_EndIf, &&L_MulAdd,     &&L_MulAddClear,
-      &&L_MulCells,  &&L_Scan,  &&L_MoveJnz,    &&L_Halt,
+      &&L_Add,       &&L_Set,         &&L_Move,       &&L_Probe,
+      &&L_Out,       &&L_In,          &&L_JumpIfZero, &&L_JumpIfNotZero,
+      &&L_IfNonZero, &&L_IfZero,      &&L_Else,       &&L_EndIf,
+      &&L_MulAdd,    &&L_MulAddClear, &&L_MulCells,   &&L_DivMod,
+      &&L_Scan,      &&L_ClearScan,   &&L_MoveJnz,    &&L_Halt,
   };
   static_assert(std::size(labels) == static_cast<std::size_t>(Op::Halt) + 1);
 
@@ -354,6 +318,15 @@ L_IfNonZero:
     BF_DISPATCH();
   }
   BF_NEXT();
+L_IfZero:
+  if (p[ip->off] != 0) {
+    ip = code + ip->arg + 1;
+    BF_DISPATCH();
+  }
+  BF_NEXT();
+L_Else:
+  ip = code + ip->arg + 1;
+  BF_DISPATCH();
 L_EndIf:
   BF_NEXT();
 L_JumpIfNotZero:
@@ -392,8 +365,38 @@ L_MulCells:
       static_cast<unsigned>(ip->arg) * static_cast<unsigned>(p[ip->off]) *
           static_cast<unsigned>(p[ip->off3]));
   BF_NEXT();
+L_DivMod:
+  {
+    if (const std::uint8_t nv = p[ip->off]; nv != 0) {
+      const std::uint8_t flags = ip->flags;
+      const bool has_r = divmod_has_r(flags);
+      const bool has_q = divmod_has_q(flags);
+      const std::uint8_t cv = p[ip->off2];
+      const std::uint8_t rv = has_r ? p[ip->off3] : 0U;
+      const std::uint8_t qv = has_q ? p[ip->off4] : 0U;
+      const DivModResult res = eval_divmod_u8(nv, cv, rv, qv, flags, ip->arg);
+      p[ip->off] = res.n;
+      p[ip->off2] = res.c;
+      if (has_r) {
+        p[ip->off3] = res.r;
+      }
+      if (has_q) {
+        p[ip->off4] = res.q;
+      }
+    }
+    BF_NEXT();
+  }
 L_Scan:
   while (*p != 0) {
+    p += ip->arg;
+    if (tick()) {
+      return;
+    }
+  }
+  BF_NEXT();
+L_ClearScan:
+  while (*p != 0) {
+    *p = 0;
     p += ip->arg;
     if (tick()) {
       return;
@@ -449,6 +452,12 @@ L_Halt:
     case Op::IfNonZero:
       ip = (p[ip->off] == 0) ? (code + ip->arg + 1) : (ip + 1);
       break;
+    case Op::IfZero:
+      ip = (p[ip->off] != 0) ? (code + ip->arg + 1) : (ip + 1);
+      break;
+    case Op::Else:
+      ip = code + ip->arg + 1;
+      break;
     case Op::EndIf:
       ++ip;
       break;
@@ -493,8 +502,38 @@ L_Halt:
               static_cast<unsigned>(p[ip->off3]));
       ++ip;
       break;
+    case Op::DivMod:
+      if (const std::uint8_t nv = p[ip->off]; nv != 0) {
+        const std::uint8_t flags = ip->flags;
+        const bool has_r = divmod_has_r(flags);
+        const bool has_q = divmod_has_q(flags);
+        const std::uint8_t cv = p[ip->off2];
+        const std::uint8_t rv = has_r ? p[ip->off3] : 0U;
+        const std::uint8_t qv = has_q ? p[ip->off4] : 0U;
+        const DivModResult res = eval_divmod_u8(nv, cv, rv, qv, flags, ip->arg);
+        p[ip->off] = res.n;
+        p[ip->off2] = res.c;
+        if (has_r) {
+          p[ip->off3] = res.r;
+        }
+        if (has_q) {
+          p[ip->off4] = res.q;
+        }
+      }
+      ++ip;
+      break;
     case Op::Scan:
       while (*p != 0) {
+        p += ip->arg;
+        if (tick()) {
+          return;
+        }
+      }
+      ++ip;
+      break;
+    case Op::ClearScan:
+      while (*p != 0) {
+        *p = 0;
         p += ip->arg;
         if (tick()) {
           return;
@@ -512,6 +551,53 @@ L_Halt:
 } // namespace
 
 export namespace bf {
+
+[[nodiscard]] bool call_guarded(const RunFn fn, unsigned char *base) {
+  struct sigaction sa{};
+  sa.sa_handler = on_tape_fault;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_NODEFER;
+
+  struct sigaction old_segv{};
+  struct sigaction old_bus{};
+  ::sigaction(SIGSEGV, &sa, &old_segv);
+  ::sigaction(SIGBUS, &sa, &old_bus);
+
+  volatile bool ok = true;
+  if (sigsetjmp(g_fault_env, 0) == 0) {
+    fn(base);
+  } else {
+    ok = false;
+  }
+
+  ::sigaction(SIGSEGV, &old_segv, nullptr);
+  ::sigaction(SIGBUS, &old_bus, nullptr);
+  return ok;
+}
+
+[[nodiscard]] bool call_guarded(const RunCtxFn fn, unsigned char *base,
+                                void *ctx) {
+  struct sigaction sa{};
+  sa.sa_handler = on_tape_fault;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_NODEFER;
+
+  struct sigaction old_segv{};
+  struct sigaction old_bus{};
+  ::sigaction(SIGSEGV, &sa, &old_segv);
+  ::sigaction(SIGBUS, &sa, &old_bus);
+
+  volatile bool ok = true;
+  if (sigsetjmp(g_fault_env, 0) == 0) {
+    fn(base, ctx);
+  } else {
+    ok = false;
+  }
+
+  ::sigaction(SIGSEGV, &old_segv, nullptr);
+  ::sigaction(SIGBUS, &old_bus, nullptr);
+  return ok;
+}
 
 void run_native(const LibraryHandle &lib, const StdinBuffer &stdin_buf) {
   if (stdin_buf.loaded() && lib.set_input() != nullptr) {
@@ -546,9 +632,8 @@ void run_native(const LibraryHandle &lib, const StdinBuffer &stdin_buf) {
     state.flush_out();
   }
 
-  const ScopedInterp guard{&state};
   const TapeMap tape;
-  const bool ok = call_guarded(interp_entry, tape.base());
+  const bool ok = call_guarded(interp_entry, tape.base(), &state);
   if (!ok) {
     state.flush_out();
     throw std::runtime_error{"Pointer out of bounds"};

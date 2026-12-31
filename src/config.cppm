@@ -14,7 +14,9 @@ export namespace bf {
 inline constexpr std::size_t TAPE_SIZE{16ULL << 20};  // 16 MiB (8 MiB - / +)
 inline constexpr std::size_t TAPE_OFFSET{8ULL << 20}; // Начало в центре ленты
 inline constexpr std::size_t GUARD_SIZE{64ULL << 20}; // 64 MiB PROT_NONE зоны
-inline constexpr std::size_t MAX_PRE_STEPS{500'000};  // Бюджет pre_evaluate
+inline constexpr std::size_t MAX_PRE_STEPS{
+    500'000}; // Общий бюджет pre_evaluate
+inline constexpr std::size_t MAX_PRE_STMT_STEPS{100'000}; // Лимит на один цикл
 
 // Максимальная величина одного шага/смещения (4x меньше GUARD_SIZE):
 // гарантирует, что выход за пределы ленты всегда попадёт в PROT_NONE guard-зону
@@ -22,10 +24,11 @@ inline constexpr std::size_t MAX_PRE_STEPS{500'000};  // Бюджет pre_evalua
 inline constexpr int MAX_STEP_CHUNK{16 << 20};
 
 struct Config {
-  int scan{3};       // 0 = scalar, 1 = NEON +-1, 3 = NEON +-1 + unrolled |s|>=2
-  int unroll{4};     // Фактор развёртки сканов при scan == 3
-  int flagset{0};    // Дополнительные флаги компилятора (см. flags())
-  int promote{28};   // Максимум ячеек для регистровой промоции цикла
+  int scan{3}; // 0 = scalar, 1 = NEON +-1, 3 = NEON +-1 + NEON/unrolled |s|>=2
+  int unroll{4};  // Фактор развёртки скалярных сканов при scan == 3
+  int flagset{0}; // Дополнительные флаги компилятора (см. flags())
+  int promote{
+      18}; // Максимум ячеек для регистровой промоции цикла (бюджет ARM64)
   int strided{1};    // Перенос ячеек в регистрах для strided-циклов
   int pgo{0};        // Сборка с PGO-профилем
   int branchless{0}; // 0 = выкл, 1 = if-conversion <= 4 ops, 2 = <= 12 ops

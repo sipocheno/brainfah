@@ -16,6 +16,7 @@ import bf.config;
 import bf.ir;
 import bf.toolchain;
 import bf.runtime;
+import bf.jit;
 
 export namespace bf {
 
@@ -162,14 +163,27 @@ struct Race {
   return r.ready;
 }
 
-[[nodiscard]] bool fast_tier_enabled(const Config &cfg,
-                                     const bool no_cache) noexcept {
-  return !no_cache && cfg.pgo == 0 && !env_has("BF_CFLAGS") &&
-         !env_has("BF_NO_FAST");
+[[nodiscard]] bool use_jit_tier() noexcept {
+  return jit_available() && !env_has("BF_NO_JIT");
+}
+
+[[nodiscard]] bool run_tier0(const ProgramIr &prog, const std::string *input,
+                             const PollFn poll, void *poll_ctx) {
+  if (use_jit_tier()) {
+    try {
+      return run_jit(prog, input, poll, poll_ctx);
+    } catch (const JitError &e) {
+      if (env_has("BF_LOADER_DEBUG")) {
+        std::println(stderr, "[jit] fallback to interpreter: {}", e.what());
+      }
+    }
+  }
+  return run_interp(prog, input, poll, poll_ctx);
 }
 
 void upgrade_in_background(const std::string_view program, const Config &cfg,
-                           const bool no_parallel) {
+                           const bool no_parallel,
+                           const ProgramIr *prebuilt = nullptr) {
   if (env_has("BF_NO_UPGRADE")) {
     return;
   }
@@ -177,7 +191,7 @@ void upgrade_in_background(const std::string_view program, const Config &cfg,
   bool created_marker = false;
   try {
     const BuildPlan up =
-        plan_build(program, cfg, false, no_parallel, {}, {}, nullptr, false);
+        plan_build(program, cfg, false, no_parallel, {}, {}, prebuilt, false);
     if (up.cached) {
       return;
     }
@@ -194,7 +208,7 @@ void upgrade_in_background(const std::string_view program, const Config &cfg,
     created_marker = true;
 
     const BuildPlan plan =
-        plan_build(program, cfg, false, no_parallel, {}, {}, nullptr, true);
+        plan_build(program, cfg, false, no_parallel, {}, {}, prebuilt, true);
     if (plan.cached) {
       fs::remove(marker, ec);
       return;
@@ -211,22 +225,29 @@ void upgrade_in_background(const std::string_view program, const Config &cfg,
   }
 }
 
-void run_interpreter_only(const std::string_view program,
-                          const std::string_view why, RunnerContext &ctx) {
-  std::println(
-      stderr, "warning: native build unavailable; using the interpreter{}",
-      env_has("BF_LOADER_DEBUG") ? std::format(" ({})", why) : std::string{});
+void run_tier0_only(const std::string_view program, const std::string_view why,
+                    RunnerContext &ctx, const ProgramIr *prebuilt = nullptr) {
+  if (!use_jit_tier()) {
+    std::println(
+        stderr, "warning: native build unavailable; using the interpreter{}",
+        env_has("BF_LOADER_DEBUG") ? std::format(" ({})", why) : std::string{});
+  } else if (env_has("BF_LOADER_DEBUG")) {
+    std::println(stderr, "[runner] native build unavailable ({}); using JIT",
+                 why);
+  }
   if (program.find(',') != std::string_view::npos) {
     ctx.stdin_buf.preload_if_regular();
   }
-  const ProgramIr prog = compile_ir(program);
+  const ProgramIr owned = prebuilt ? ProgramIr{} : compile_ir(program);
+  const ProgramIr &prog = prebuilt ? *prebuilt : owned;
   const std::string *input_ptr =
       ctx.stdin_buf.loaded() ? &ctx.stdin_buf.data() : nullptr;
-  (void)run_interp(prog, input_ptr, nullptr, nullptr);
+  (void)run_tier0(prog, input_ptr, nullptr, nullptr);
 }
 
 void train_pgo(const std::string_view program, const Config &cfg,
-               const bool quiet, RunnerContext &ctx) {
+               const bool quiet, RunnerContext &ctx,
+               const ProgramIr *prebuilt = nullptr) {
   const Toolchain tc = get_toolchain();
   const fs::path prof = pgo_profile_path(program, cfg, tc);
   const auto pid = static_cast<long>(::getpid());
@@ -239,7 +260,7 @@ void train_pgo(const std::string_view program, const Config &cfg,
   gen_cfg.pgo = 0;
   const std::string gen =
       build_library(program, gen_cfg, true, ctx.no_parallel,
-                    "-fprofile-instr-generate -DBF_PGO", "pgo-gen");
+                    "-fprofile-instr-generate -DBF_PGO", "pgo-gen", prebuilt);
 
   try {
     if (quiet) {
@@ -281,14 +302,11 @@ void train_pgo(const std::string_view program, const Config &cfg,
 
   const fs::path tmp =
       tc.dir / std::format("{}.{}.tmp.profdata", prof.stem().string(), pid);
-  const std::string cmd =
-      std::format("{} merge -output={} {}", find_profdata(tc.cc_raw),
-                  shell_quote(tmp.string()), shell_quote(raw.string()));
-  const int rc = std::system(cmd.c_str());
+  const bool merged = merge_profdata(tc, raw, tmp);
 
   std::error_code ec;
   fs::remove(raw, ec);
-  if (rc != 0) {
+  if (!merged) {
     fs::remove(tmp, ec);
     throw std::runtime_error{
         "llvm-profdata merge failed (set BF_PROFDATA to its path)"};
@@ -298,10 +316,12 @@ void train_pgo(const std::string_view program, const Config &cfg,
 
 [[nodiscard]] double time_variant(const std::string_view program,
                                   const Config &cfg, const int reps,
-                                  RunnerContext &ctx) {
+                                  RunnerContext &ctx,
+                                  const ProgramIr *prebuilt) {
   std::string path;
   try {
-    path = build_library(program, cfg, false, ctx.no_parallel);
+    path =
+        build_library(program, cfg, false, ctx.no_parallel, {}, {}, prebuilt);
   } catch (const std::exception &) {
     return 1e30;
   }
@@ -375,74 +395,76 @@ void run_tiered(const std::string_view program, const bool no_cache,
   try {
     (void)get_toolchain();
   } catch (const std::exception &e) {
-    run_interpreter_only(program, e.what(), ctx);
+    run_tier0_only(program, e.what(), ctx);
     return;
   }
 
-  const bool fast = fast_tier_enabled(ctx.cfg, no_cache);
-#ifdef __APPLE__
-  // -rotation-max-header-size=0: LoopRotate доминировал во времени -O1 сборки
-  // при неизменной скорости сгенерированного кода.
-  constexpr std::string_view fast_extra =
-      "-O1 -mllvm -rotation-max-header-size=0";
-#else
-  constexpr std::string_view fast_extra = "-O1";
-#endif
-  const std::string_view extra = fast ? fast_extra : "";
-  const std::string_view tag = fast ? "fast" : "";
-
-  std::string full_lib;
-  if (fast) {
-    const BuildPlan full = plan_build(program, ctx.cfg, no_cache,
-                                      ctx.no_parallel, {}, {}, nullptr, false);
-    full_lib = full.lib;
-    if (full.cached) {
-      const auto lib = load_library_or_recover(full.lib, ctx);
+  // Быстрый путь (warm): если -O3 кэш уже собран, запускаем его напрямую.
+  if (!no_cache) {
+    const BuildPlan cached_probe = plan_build(
+        program, ctx.cfg, false, ctx.no_parallel, {}, {}, nullptr, false);
+    if (cached_probe.cached) {
+      const auto lib = load_library_or_recover(cached_probe.lib, ctx);
       run_native(*lib, ctx.stdin_buf);
       return;
     }
   }
 
-  const auto run_and_maybe_upgrade = [&](const std::string &path) {
-    const auto lib = load_library_or_recover(path, ctx);
-    const auto t0 = std::chrono::steady_clock::now();
-    run_native(*lib, ctx.stdin_buf);
-    const double secs =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
-            .count();
-    if (fast && path != full_lib && secs > 0.1) {
-      upgrade_in_background(program, ctx.cfg, ctx.no_parallel);
-    }
-  };
+  const ProgramIr prog = compile_ir(program);
 
-  const auto build_and_run = [&] {
-    std::string path;
-    try {
-      path = build_library(program, ctx.cfg, no_cache, ctx.no_parallel, extra,
-                           tag);
-    } catch (const std::exception &e) {
-      run_interpreter_only(program, e.what(), ctx);
-      return;
+  // Если pre_evaluate уже полностью вычислил программу, компиляция не нужна.
+  if (prog.code.empty() || prog.code[0].op == Op::Halt) {
+    if (!prog.pre_output.empty()) {
+      (void)write_all(STDOUT_FILENO, prog.pre_output);
     }
-    run_and_maybe_upgrade(path);
-  };
-
-  const bool eligible =
-      !env_has("BF_NO_TIER") && (!has_input || ctx.stdin_buf.loaded());
-  const BuildPlan probe = plan_build(
-      program, ctx.cfg, no_cache, ctx.no_parallel, extra, tag, nullptr, false);
-  if (probe.cached || !eligible) {
-    build_and_run();
     return;
   }
 
-  const ProgramIr prog = compile_ir(program);
+  const auto build_and_run_sync = [&] {
+    std::string path;
+    try {
+      path = build_library(program, ctx.cfg, no_cache, ctx.no_parallel, {}, {},
+                           &prog);
+    } catch (const std::exception &e) {
+      run_tier0_only(program, e.what(), ctx, &prog);
+      return;
+    }
+    const auto lib = load_library_or_recover(path, ctx);
+    run_native(*lib, ctx.stdin_buf);
+  };
+
+  if (env_has("BF_NO_TIER")) {
+    build_and_run_sync();
+    return;
+  }
+
+  // Живой / pipe stdin (нельзя перемотать после старта): при наличии ARM64 JIT
+  // запускаем мгновенно в JIT без ожидания Clang, а для долгих программ
+  // прогреваем -O3 кэш в фоне для следующих запусков.
+  const bool live_stdin = has_input && !ctx.stdin_buf.loaded();
+  if (live_stdin) {
+    if (!use_jit_tier()) {
+      build_and_run_sync();
+      return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    (void)run_tier0(prog, nullptr, nullptr, nullptr);
+    const double secs =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+            .count();
+    if (!no_cache && ctx.cfg.pgo == 0 && secs > 0.05) {
+      upgrade_in_background(program, ctx.cfg, ctx.no_parallel, &prog);
+    }
+    return;
+  }
+
+  // Гонка: Tier 0 (ARM64 JIT или интерпретатор) против фоновой сборки -O3.
   BuildPlan plan;
   try {
-    plan = plan_build(program, ctx.cfg, no_cache, ctx.no_parallel, extra, tag,
+    plan = plan_build(program, ctx.cfg, no_cache, ctx.no_parallel, {}, {},
                       &prog, true);
   } catch (const std::exception &e) {
-    run_interpreter_only(program, e.what(), ctx);
+    run_tier0_only(program, e.what(), ctx, &prog);
     return;
   }
 
@@ -450,7 +472,7 @@ void run_tiered(const std::string_view program, const bool no_cache,
   race.pid = spawn_compile(plan);
   if (race.pid < 0) {
     remove_plan_files(plan);
-    build_and_run();
+    build_and_run_sync();
     return;
   }
 
@@ -458,9 +480,10 @@ void run_tiered(const std::string_view program, const bool no_cache,
   static const std::string no_input;
   const std::string *input_ptr =
       ctx.stdin_buf.loaded() ? &ctx.stdin_buf.data() : &no_input;
-  const bool finished = run_interp(prog, input_ptr, race_poll, &race);
+  const bool finished = run_tier0(prog, input_ptr, race_poll, &race);
   if (!finished) {
-    run_and_maybe_upgrade(plan.lib);
+    const auto lib = load_library_or_recover(plan.lib, ctx);
+    run_native(*lib, ctx.stdin_buf);
     return;
   }
 
@@ -468,7 +491,7 @@ void run_tiered(const std::string_view program, const bool no_cache,
     const double secs =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
             .count();
-    if (secs < 0.25) {
+    if (no_cache || secs < 0.08) {
       ::kill(-race.pid, SIGKILL);
       (void)waitpid_retry(race.pid, nullptr);
       remove_plan_files(plan);
@@ -485,9 +508,10 @@ void run_pgo(const std::string_view program, const bool no_cache,
   ctx.cfg.pgo = 1;
   std::error_code ec;
   if (no_cache || !fs::exists(pgo_profile_path(program, ctx.cfg, tc), ec)) {
-    train_pgo(program, ctx.cfg, false, ctx);
+    const ProgramIr prog = compile_ir(program);
+    train_pgo(program, ctx.cfg, false, ctx, &prog);
     // Прогреваем кэш для следующего запуска.
-    (void)build_library(program, ctx.cfg, true, ctx.no_parallel);
+    (void)build_library(program, ctx.cfg, true, ctx.no_parallel, {}, {}, &prog);
     return;
   }
   const std::string path =
@@ -501,15 +525,17 @@ void run_tune(const std::string_view program, RunnerContext &ctx) {
     throw std::runtime_error{"--tune needs a program without input (',')"};
   }
 
+  const ProgramIr prog = compile_ir(program);
+
   Config best{};
-  double best_t = time_variant(program, best, 3, ctx);
+  double best_t = time_variant(program, best, 3, ctx, &prog);
   if (best_t > 1e29) {
     throw std::runtime_error{"baseline variant failed to build or run"};
   }
   std::println(stderr, "baseline {:<12} {:.3f}s", best.tag(), best_t);
 
   const auto try_cfg = [&](const Config &cand) {
-    const double t = time_variant(program, cand, 3, ctx);
+    const double t = time_variant(program, cand, 3, ctx, &prog);
     std::println(stderr, "         {:<12} {:.3f}s", cand.tag(), t);
     if (t < best_t * 0.98) {
       best_t = t;
@@ -544,14 +570,14 @@ void run_tune(const std::string_view program, RunnerContext &ctx) {
     cand.branchless = v;
     try_cfg(cand);
   }
-  for (const int v : {12, 20, 40, 64}) {
+  for (const int v : {8, 12, 24, 36, 56}) {
     Config cand = best;
     cand.promote = v;
     try_cfg(cand);
   }
 
   try {
-    train_pgo(program, best, true, ctx);
+    train_pgo(program, best, true, ctx, &prog);
     Config cand = best;
     cand.pgo = 1;
     try_cfg(cand);
