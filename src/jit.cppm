@@ -394,124 +394,6 @@ unsigned char *jit_scan_n8(unsigned char *p) noexcept {
   }
 }
 
-template <int A> unsigned char *jit_scan_tbl_pos(unsigned char *p) noexcept {
-  constexpr int k = 1 + 63 / A;
-  constexpr int step = k * A;
-  constexpr bool wide16 = (k > 8);
-  constexpr auto idx_arr = []() constexpr {
-    std::array<std::uint8_t, 16> arr{};
-    for (int j = 0; j < 16; ++j) {
-      if (j < k) {
-        arr[static_cast<std::size_t>(j)] = static_cast<std::uint8_t>(j * A);
-      } else {
-        arr[static_cast<std::size_t>(j)] = 0U;
-      }
-    }
-    return arr;
-  }();
-  v16u8 idx;
-  std::memcpy(&idx, idx_arr.data(), 16);
-
-  for (;;) {
-    if ((reinterpret_cast<std::uintptr_t>(p) & 4095U) <= 4032U) {
-      std::uint64_t mask = 0;
-      if constexpr (wide16) {
-        __asm__("ld1 {v0.16b, v1.16b, v2.16b, v3.16b}, [%1]\n\t"
-                "tbl v4.16b, {v0.16b, v1.16b, v2.16b, v3.16b}, %2.16b\n\t"
-                "cmeq v4.16b, v4.16b, #0\n\t"
-                "shrn v4.8b, v4.8h, #4\n\t"
-                "fmov %0, d4"
-                : "=r"(mask)
-                : "r"(p), "w"(idx)
-                : "v0", "v1", "v2", "v3", "v4", "memory");
-        if (mask != 0) {
-          return p + ((static_cast<std::size_t>(__builtin_ctzll(mask)) >> 2U) *
-                      static_cast<std::size_t>(A));
-        }
-      } else {
-        __asm__("ld1 {v0.16b, v1.16b, v2.16b, v3.16b}, [%1]\n\t"
-                "tbl v4.8b, {v0.16b, v1.16b, v2.16b, v3.16b}, %2.8b\n\t"
-                "cmeq v4.8b, v4.8b, #0\n\t"
-                "fmov %0, d4"
-                : "=r"(mask)
-                : "r"(p), "w"(idx)
-                : "v0", "v1", "v2", "v3", "v4", "memory");
-        if (mask != 0) {
-          return p + ((static_cast<std::size_t>(__builtin_ctzll(mask)) >> 3U) *
-                      static_cast<std::size_t>(A));
-        }
-      }
-      p += step;
-    } else {
-      if (*p == 0) {
-        return p;
-      }
-      p += A;
-    }
-  }
-}
-
-template <int A> unsigned char *jit_scan_tbl_neg(unsigned char *p) noexcept {
-  constexpr int k = 1 + 63 / A;
-  constexpr int step = k * A;
-  constexpr bool wide16 = (k > 8);
-  constexpr auto idx_arr = []() constexpr {
-    std::array<std::uint8_t, 16> arr{};
-    for (int j = 0; j < 16; ++j) {
-      if (j < k) {
-        arr[static_cast<std::size_t>(j)] =
-            static_cast<std::uint8_t>(63 - j * A);
-      } else if (wide16 || j < 8) {
-        arr[static_cast<std::size_t>(j)] = 63U;
-      } else {
-        arr[static_cast<std::size_t>(j)] = 0U;
-      }
-    }
-    return arr;
-  }();
-  v16u8 idx;
-  std::memcpy(&idx, idx_arr.data(), 16);
-
-  for (;;) {
-    if ((reinterpret_cast<std::uintptr_t>(p) & 4095U) >= 63U) {
-      unsigned char *q = p - 63;
-      std::uint64_t mask = 0;
-      if constexpr (wide16) {
-        __asm__("ld1 {v0.16b, v1.16b, v2.16b, v3.16b}, [%1]\n\t"
-                "tbl v4.16b, {v0.16b, v1.16b, v2.16b, v3.16b}, %2.16b\n\t"
-                "cmeq v4.16b, v4.16b, #0\n\t"
-                "shrn v4.8b, v4.8h, #4\n\t"
-                "fmov %0, d4"
-                : "=r"(mask)
-                : "r"(q), "w"(idx)
-                : "v0", "v1", "v2", "v3", "v4", "memory");
-        if (mask != 0) {
-          return p - ((static_cast<std::size_t>(__builtin_ctzll(mask)) >> 2U) *
-                      static_cast<std::size_t>(A));
-        }
-      } else {
-        __asm__("ld1 {v0.16b, v1.16b, v2.16b, v3.16b}, [%1]\n\t"
-                "tbl v4.8b, {v0.16b, v1.16b, v2.16b, v3.16b}, %2.8b\n\t"
-                "cmeq v4.8b, v4.8b, #0\n\t"
-                "fmov %0, d4"
-                : "=r"(mask)
-                : "r"(q), "w"(idx)
-                : "v0", "v1", "v2", "v3", "v4", "memory");
-        if (mask != 0) {
-          return p - ((static_cast<std::size_t>(__builtin_ctzll(mask)) >> 3U) *
-                      static_cast<std::size_t>(A));
-        }
-      }
-      p -= step;
-    } else {
-      if (*p == 0) {
-        return p;
-      }
-      p -= A;
-    }
-  }
-}
-
 // --- Состояние выполнения и ABI-структура (передаётся в x20) ---
 
 using ScanFn = unsigned char *(*)(unsigned char *);
@@ -525,8 +407,16 @@ struct JitAbi {
   std::uint64_t (*fn_poll)(JitAbi *);
   ScanFn fn_clear_r1;
   ScanFn fn_clear_l1;
-  ScanFn fn_scan_pos[17];
-  ScanFn fn_scan_neg[17];
+  ScanFn fn_scan_r1;
+  ScanFn fn_scan_l1;
+  ScanFn fn_scan_p2;
+  ScanFn fn_scan_n2;
+  ScanFn fn_scan_p3;
+  ScanFn fn_scan_n3;
+  ScanFn fn_scan_p4;
+  ScanFn fn_scan_n4;
+  ScanFn fn_scan_p8;
+  ScanFn fn_scan_n8;
 };
 
 struct JitState {
@@ -752,6 +642,28 @@ public:
     emit(0x53001C00U | (rn << 5U) | rd);
   }
 
+  void ubfx_w(const std::uint32_t rd, const std::uint32_t rn,
+              const std::uint32_t lsb, const std::uint32_t width) {
+    const std::uint32_t immr = lsb & 0x1FU;
+    const std::uint32_t imms = (lsb + width - 1U) & 0x1FU;
+    emit(0x53000000U | (immr << 16U) | (imms << 10U) | (rn << 5U) | rd);
+  }
+
+  void and_w_imm1(const std::uint32_t rd, const std::uint32_t rn) {
+    emit(0x12000000U | (rn << 5U) | rd);
+  }
+
+  void tst_w_imm1(const std::uint32_t rn) { emit(0x7200001FU | (rn << 5U)); }
+
+  void and_w(const std::uint32_t rd, const std::uint32_t rn,
+             const std::uint32_t rm) {
+    emit(0x0A000000U | (rm << 16U) | (rn << 5U) | rd);
+  }
+
+  void and_x_4095(const std::uint32_t rd, const std::uint32_t rn) {
+    emit(0x92402C00U | (rn << 5U) | rd);
+  }
+
   void add_w_imm(const std::uint32_t rd, const std::uint32_t rn,
                  const std::uint32_t imm12) {
     emit(0x11000000U | ((imm12 & 0xFFFU) << 10U) | (rn << 5U) | rd);
@@ -793,12 +705,27 @@ public:
     emit(0x7100001FU | ((imm12 & 0xFFFU) << 10U) | (rn << 5U));
   }
 
+  void cmp_x_imm(const std::uint32_t rn, const std::uint32_t imm12) {
+    emit(0xF100001FU | ((imm12 & 0xFFFU) << 10U) | (rn << 5U));
+  }
+
   void cmp_w(const std::uint32_t rn, const std::uint32_t rm) {
     emit(0x6B00001FU | (rm << 16U) | (rn << 5U));
   }
 
   void cmp_x(const std::uint32_t rn, const std::uint32_t rm) {
     emit(0xEB00001FU | (rm << 16U) | (rn << 5U));
+  }
+
+  void ccmp_w_imm(const std::uint32_t rn, const std::uint32_t imm5,
+                  const std::uint32_t nzcv, const std::uint32_t cond) {
+    emit(0x7A400800U | ((imm5 & 0x1FU) << 16U) | ((cond & 0xFU) << 12U) |
+         (rn << 5U) | (nzcv & 0xFU));
+  }
+
+  void csel_w(const std::uint32_t rd, const std::uint32_t rn,
+              const std::uint32_t rm, const std::uint32_t cond) {
+    emit(0x1A800000U | (rm << 16U) | ((cond & 0xFU) << 12U) | (rn << 5U) | rd);
   }
 
   void mul_w(const std::uint32_t rd, const std::uint32_t rn,
@@ -1121,6 +1048,56 @@ public:
     }
   }
 
+  void emit_shr_add(const int src_off, const int dst_off,
+                    const std::uint8_t shift, const int factor) {
+    const int f = mod256(factor);
+    if (f == 0 || shift >= 8U) {
+      return;
+    }
+    const std::uint32_t rs = load_slot(src_off).reg;
+    Slot &ds = load_slot(dst_off);
+    const std::uint32_t rd = ds.reg;
+    a_.ubfx_w(0, rs, static_cast<std::uint32_t>(shift),
+              8U - static_cast<std::uint32_t>(shift));
+    if (f == 1) {
+      a_.add_w(rd, rd, 0);
+    } else if (f == 255) {
+      a_.sub_w(rd, rd, 0);
+    } else {
+      a_.movz_w(1, static_cast<std::uint16_t>(f));
+      a_.madd_w(rd, 0, 1, rd);
+    }
+    ds.dirty = true;
+    ds.clean_u8 = false;
+  }
+
+  void emit_and_add(const int src_off, const int dst_off,
+                    const std::uint8_t mask, const int factor) {
+    const int f = mod256(factor);
+    if (f == 0 || mask == 0U) {
+      return;
+    }
+    const std::uint32_t rs = load_slot(src_off).reg;
+    Slot &ds = load_slot(dst_off);
+    const std::uint32_t rd = ds.reg;
+    if (mask == 1U) {
+      a_.and_w_imm1(0, rs);
+    } else {
+      a_.movz_w(0, static_cast<std::uint16_t>(mask));
+      a_.and_w(0, rs, 0);
+    }
+    if (f == 1) {
+      a_.add_w(rd, rd, 0);
+    } else if (f == 255) {
+      a_.sub_w(rd, rd, 0);
+    } else {
+      a_.movz_w(1, static_cast<std::uint16_t>(f));
+      a_.madd_w(rd, 0, 1, rd);
+    }
+    ds.dirty = true;
+    ds.clean_u8 = false;
+  }
+
   void emit_mul_cells(const int a_off, const int b_off, const int dst_off,
                       const int factor) {
     const int f = mod256(factor);
@@ -1154,8 +1131,6 @@ public:
     }
   }
 
-  // Сбрасывает все грязные слоты в память и помещает чистое 8-битное значение
-  // p[off] в w0 (без повторного чтения из памяти, если ячейка была в кэше).
   void flush_and_load_w0(const int off) {
     if (const Slot *s = find(off); s != nullptr) {
       if (s->clean_u8) {
@@ -1168,6 +1143,21 @@ public:
     }
     flush_and_clear();
     a_.ldrb_off(0, R_P, off);
+  }
+
+  [[nodiscard]] std::uint32_t flush_dirty_and_get_clean_reg(const int off) {
+    Slot &s = load_slot(off);
+    if (!s.clean_u8) {
+      a_.uxtb(s.reg, s.reg);
+      s.clean_u8 = true;
+    }
+    for (auto &slot : slots_) {
+      if (slot.valid && slot.dirty) {
+        a_.strb_off(slot.reg, R_P, slot.off);
+        slot.dirty = false;
+      }
+    }
+    return s.reg;
   }
 };
 
@@ -1215,6 +1205,16 @@ class JitCompiler {
     return {.idx = a_.emit_b_placeholder(), .is_b26 = true};
   }
 
+  [[nodiscard]] BranchFixup emit_skip_if_even(const std::uint32_t reg,
+                                              const std::size_t ir_span) {
+    a_.tst_w_imm1(reg);
+    if (ir_span <= kShortIrSpan) {
+      return {.idx = a_.emit_bcond_placeholder(COND_EQ), .is_b26 = false};
+    }
+    a_.emit_bcond_rel(COND_NE, 2);
+    return {.idx = a_.emit_b_placeholder(), .is_b26 = true};
+  }
+
   void ensure_clean(const std::uint32_t reg, std::uint32_t &dirty_mask) {
     if ((dirty_mask & (1U << reg)) != 0U) {
       a_.uxtb(reg, reg);
@@ -1248,15 +1248,19 @@ class JitCompiler {
 
   void emit_divmod_core(const Ir &ins, const bool regs,
                         const std::unordered_map<int, std::uint32_t> *rmap,
-                        const std::uint32_t *dirty_mask) {
+                        const std::uint32_t *dirty_mask,
+                        const std::set<int> *mem_cond = nullptr) {
     const bool has_r = divmod_has_r(ins.flags);
     const bool has_q = divmod_has_q(ins.flags);
     const bool is_const = divmod_is_const(ins.flags);
     const auto k_const = static_cast<std::uint16_t>(divmod_const_k(ins.arg));
     const auto q_step = static_cast<std::uint16_t>(divmod_q_step(ins.arg));
 
+    const auto is_reg = [&](const int off) -> bool {
+      return regs && (mem_cond == nullptr || !mem_cond->contains(off));
+    };
     const auto load_cell = [&](const std::uint32_t dst, const int off) {
-      if (regs) {
+      if (is_reg(off)) {
         const std::uint32_t sr = rmap->at(off);
         if (dirty_mask != nullptr && (*dirty_mask & (1U << sr)) != 0U) {
           a_.uxtb(dst, sr);
@@ -1268,7 +1272,7 @@ class JitCompiler {
       }
     };
     const auto store_cell = [&](const std::uint32_t src, const int off) {
-      if (regs) {
+      if (is_reg(off)) {
         a_.mov_w(rmap->at(off), src);
       } else {
         a_.strb_off(src, R_P, off);
@@ -1293,7 +1297,7 @@ class JitCompiler {
     a_.mov_w(4, 1);
     a_.patch_b26(c_ready_br, a_.pos());
 
-    if (regs) {
+    if (is_reg(ins.off)) {
       a_.movz_w(rmap->at(ins.off), 0);
     } else {
       a_.strb_off(R_ZR, R_P, ins.off);
@@ -1369,14 +1373,20 @@ class JitCompiler {
     }
   }
 
-  // Вычисляет битовую маску регистров, записываемых внутри [from..to].
   [[nodiscard]] std::uint32_t
   written_reg_mask(const std::size_t from, const std::size_t to,
-                   const std::unordered_map<int, std::uint32_t> &rmap) const {
+                   const std::unordered_map<int, std::uint32_t> &rmap,
+                   const std::map<int, std::uint32_t> *carry_hi_regs) const {
     std::uint32_t mask = 0;
     const auto mark = [&](const int off) {
       if (const auto it = rmap.find(off); it != rmap.end()) {
         mask |= (1U << it->second);
+      }
+      if (carry_hi_regs != nullptr) {
+        if (const auto it = carry_hi_regs->find(off);
+            it != carry_hi_regs->end()) {
+          mask |= (1U << it->second);
+        }
       }
     };
     for (std::size_t k = from; k <= to; ++k) {
@@ -1388,6 +1398,8 @@ class JitCompiler {
         break;
       case Op::MulAdd:
       case Op::MulCells:
+      case Op::ShrAdd:
+      case Op::AndAdd:
         mark(b.off2);
         break;
       case Op::MulAddClear:
@@ -1411,80 +1423,292 @@ class JitCompiler {
     return mask;
   }
 
-  void emit_promoted_body(const std::size_t from, const std::size_t to,
-                          const std::unordered_map<int, std::uint32_t> &rmap,
-                          std::uint32_t &dirty_mask) {
+  // If-conversion (cmp/tst + add/movz + csel) для коротких `if` без Else
+  // внутри промоученных циклов (снимает branch misprediction на carry-циклах).
+  [[nodiscard]] std::size_t
+  try_emit_branchless_if(const std::size_t open_k,
+                         const std::unordered_map<int, std::uint32_t> &rmap,
+                         std::uint32_t &dirty_mask,
+                         const std::set<int> *mem_cond,
+                         const std::map<int, std::uint32_t> *carry_hi_regs) {
+    const Ir &cond_ins = ir_[open_k];
+    const auto end_k = static_cast<std::size_t>(cond_ins.arg);
+    if (ir_[end_k].op != Op::EndIf || end_k <= open_k + 1 ||
+        end_k - open_k - 1 > 4) {
+      return 0;
+    }
+    if (mem_cond != nullptr && mem_cond->contains(cond_ins.off)) {
+      return 0;
+    }
+
+    const auto lookup_reg = [&](const int off,
+                                const bool is_add) -> std::uint32_t {
+      if (is_add && carry_hi_regs != nullptr) {
+        if (const auto it = carry_hi_regs->find(off);
+            it != carry_hi_regs->end()) {
+          return it->second;
+        }
+      }
+      if (mem_cond != nullptr && mem_cond->contains(off)) {
+        return 32U;
+      }
+      if (const auto it = rmap.find(off); it != rmap.end()) {
+        return it->second;
+      }
+      return 32U;
+    };
+
+    std::uint32_t seen_regs = 0;
+    for (std::size_t k = open_k + 1; k < end_k; ++k) {
+      const Ir &b = ir_[k];
+      if (b.op != Op::Add && b.op != Op::Set) {
+        return 0;
+      }
+      const std::uint32_t reg = lookup_reg(b.off, b.op == Op::Add);
+      if (reg >= 32U || (seen_regs & (1U << reg)) != 0U) {
+        return 0;
+      }
+      seen_regs |= (1U << reg);
+    }
+
+    const std::uint32_t cr = rmap.at(cond_ins.off);
+    std::uint32_t true_cond = COND_NE;
+    if (cond_ins.op == Op::IfNonZero) {
+      ensure_clean(cr, dirty_mask);
+      a_.cmp_w_imm(cr, 0);
+      true_cond = COND_NE;
+    } else if (cond_ins.op == Op::IfZero) {
+      ensure_clean(cr, dirty_mask);
+      a_.cmp_w_imm(cr, 0);
+      true_cond = COND_EQ;
+    } else if (cond_ins.op == Op::IfGe) {
+      ensure_clean(cr, dirty_mask);
+      a_.cmp_w_imm(cr, static_cast<std::uint32_t>(cond_ins.flags));
+      true_cond = COND_HS;
+    } else {
+      a_.tst_w_imm1(cr);
+      true_cond = COND_NE;
+    }
+
+    for (std::size_t k = open_k + 1; k < end_k; ++k) {
+      const Ir &b = ir_[k];
+      const std::uint32_t reg = lookup_reg(b.off, b.op == Op::Add);
+      if (b.op == Op::Add) {
+        const int d = mod256(b.arg);
+        if (d != 0) {
+          a_.add_w_imm(0, reg, static_cast<std::uint32_t>(d));
+          a_.csel_w(reg, 0, reg, true_cond);
+          dirty_mask |= (1U << reg);
+        }
+      } else {
+        a_.movz_w(0, static_cast<std::uint16_t>(mod256(b.arg)));
+        a_.csel_w(reg, 0, reg, true_cond);
+      }
+    }
+    return end_k;
+  }
+
+  void emit_promoted_body(
+      const std::size_t from, const std::size_t to,
+      const std::unordered_map<int, std::uint32_t> &rmap,
+      std::uint32_t &dirty_mask, const std::set<int> *mem_cond = nullptr,
+      const std::map<int, std::uint32_t> *carry_hi_regs = nullptr) {
     struct InnerFrame {
       BranchFixup skip{};
       std::size_t body_pos{};
       std::uint32_t cond_reg{};
+      int cond_off{};
+      bool cond_is_mem{false};
       std::uint32_t pre_dirty{};
       std::uint32_t then_dirty{};
       bool has_else{false};
     };
     std::vector<InnerFrame> istack;
 
+    const auto is_mem = [&](const int off) -> bool {
+      return mem_cond != nullptr && mem_cond->contains(off);
+    };
+
     for (std::size_t k = from; k < to; ++k) {
       const Ir &b = ir_[k];
       switch (b.op) {
       case Op::Add: {
-        const std::uint32_t r = rmap.at(b.off);
         const int d = mod256(b.arg);
-        if (d != 0) {
+        if (d == 0) {
+          break;
+        }
+        if (carry_hi_regs != nullptr) {
+          if (const auto it = carry_hi_regs->find(b.off);
+              it != carry_hi_regs->end()) {
+            const std::uint32_t r = it->second;
+            a_.add_w_imm(r, r, static_cast<std::uint32_t>(d));
+            dirty_mask |= (1U << r);
+            break;
+          }
+        }
+        if (is_mem(b.off)) {
+          a_.ldrb_off(0, R_P, b.off);
+          a_.add_w_imm(0, 0, static_cast<std::uint32_t>(d));
+          a_.strb_off(0, R_P, b.off);
+        } else {
+          const std::uint32_t r = rmap.at(b.off);
           a_.add_w_imm(r, r, static_cast<std::uint32_t>(d));
           dirty_mask |= (1U << r);
         }
         break;
       }
       case Op::Set: {
-        const std::uint32_t r = rmap.at(b.off);
-        a_.movz_w(r, static_cast<std::uint16_t>(mod256(b.arg)));
-        dirty_mask &= ~(1U << r);
+        const auto v = static_cast<std::uint16_t>(mod256(b.arg));
+        if (is_mem(b.off)) {
+          if (v == 0U) {
+            a_.strb_off(R_ZR, R_P, b.off);
+          } else {
+            a_.movz_w(0, v);
+            a_.strb_off(0, R_P, b.off);
+          }
+        } else {
+          const std::uint32_t r = rmap.at(b.off);
+          a_.movz_w(r, v);
+          dirty_mask &= ~(1U << r);
+        }
         break;
       }
       case Op::MulAdd:
       case Op::MulAddClear: {
-        const std::uint32_t rs = rmap.at(b.off);
-        const std::uint32_t rd = rmap.at(b.off2);
         const int factor = mod256(b.arg);
+        const bool src_m = is_mem(b.off);
+        const bool dst_m = is_mem(b.off2);
+        std::uint32_t rs = 0;
+        if (src_m) {
+          a_.ldrb_off(1, R_P, b.off);
+          rs = 1;
+        } else {
+          rs = rmap.at(b.off);
+        }
+        std::uint32_t rd = 0;
+        if (dst_m) {
+          a_.ldrb_off(2, R_P, b.off2);
+          rd = 2;
+        } else {
+          rd = rmap.at(b.off2);
+        }
         if (factor == 1) {
           a_.add_w(rd, rd, rs);
-          dirty_mask |= (1U << rd);
         } else if (factor == 255) {
           a_.sub_w(rd, rd, rs);
-          dirty_mask |= (1U << rd);
         } else if (factor != 0) {
           a_.movz_w(0, static_cast<std::uint16_t>(factor));
           a_.madd_w(rd, rs, 0, rd);
+        }
+        if (dst_m) {
+          if (factor != 0) {
+            a_.strb_off(rd, R_P, b.off2);
+          }
+        } else if (factor != 0) {
           dirty_mask |= (1U << rd);
         }
         if (b.op == Op::MulAddClear) {
-          a_.movz_w(rs, 0);
-          dirty_mask &= ~(1U << rs);
+          if (src_m) {
+            a_.strb_off(R_ZR, R_P, b.off);
+          } else {
+            a_.movz_w(rs, 0);
+            dirty_mask &= ~(1U << rs);
+          }
+        }
+        break;
+      }
+      case Op::ShrAdd:
+      case Op::AndAdd: {
+        const int factor = mod256(b.arg);
+        if (factor == 0 || (b.op == Op::ShrAdd && b.flags >= 8U) ||
+            (b.op == Op::AndAdd && b.flags == 0U)) {
+          break;
+        }
+        const bool src_m = is_mem(b.off);
+        const bool dst_m = is_mem(b.off2);
+        std::uint32_t rs = 0;
+        if (src_m) {
+          a_.ldrb_off(2, R_P, b.off);
+          rs = 2;
+        } else {
+          rs = rmap.at(b.off);
+        }
+        if (b.op == Op::ShrAdd) {
+          a_.ubfx_w(0, rs, static_cast<std::uint32_t>(b.flags),
+                    8U - static_cast<std::uint32_t>(b.flags));
+        } else if (b.flags == 1U) {
+          a_.and_w_imm1(0, rs);
+        } else {
+          a_.movz_w(0, static_cast<std::uint16_t>(b.flags));
+          a_.and_w(0, rs, 0);
+        }
+        std::uint32_t rd = 0;
+        if (dst_m) {
+          a_.ldrb_off(3, R_P, b.off2);
+          rd = 3;
+        } else {
+          rd = rmap.at(b.off2);
+        }
+        if (factor == 1) {
+          a_.add_w(rd, rd, 0);
+        } else if (factor == 255) {
+          a_.sub_w(rd, rd, 0);
+        } else {
+          a_.movz_w(1, static_cast<std::uint16_t>(factor));
+          a_.madd_w(rd, 0, 1, rd);
+        }
+        if (dst_m) {
+          a_.strb_off(rd, R_P, b.off2);
+        } else {
+          dirty_mask |= (1U << rd);
         }
         break;
       }
       case Op::MulCells: {
-        const std::uint32_t ra = rmap.at(b.off);
-        const std::uint32_t rb = rmap.at(b.off3);
-        const std::uint32_t rd = rmap.at(b.off2);
         const int factor = mod256(b.arg);
-        if (factor != 0) {
-          a_.mul_w(0, ra, rb);
-          if (factor == 1) {
-            a_.add_w(rd, rd, 0);
-          } else if (factor == 255) {
-            a_.sub_w(rd, rd, 0);
-          } else {
-            a_.movz_w(1, static_cast<std::uint16_t>(factor));
-            a_.madd_w(rd, 0, 1, rd);
-          }
+        if (factor == 0) {
+          break;
+        }
+        std::uint32_t ra = 0;
+        if (is_mem(b.off)) {
+          a_.ldrb_off(2, R_P, b.off);
+          ra = 2;
+        } else {
+          ra = rmap.at(b.off);
+        }
+        std::uint32_t rb = 0;
+        if (is_mem(b.off3)) {
+          a_.ldrb_off(3, R_P, b.off3);
+          rb = 3;
+        } else {
+          rb = rmap.at(b.off3);
+        }
+        const bool dst_m = is_mem(b.off2);
+        std::uint32_t rd = 0;
+        if (dst_m) {
+          a_.ldrb_off(1, R_P, b.off2);
+          rd = 1;
+        } else {
+          rd = rmap.at(b.off2);
+        }
+        a_.mul_w(0, ra, rb);
+        if (factor == 1) {
+          a_.add_w(rd, rd, 0);
+        } else if (factor == 255) {
+          a_.sub_w(rd, rd, 0);
+        } else {
+          a_.movz_w(2, static_cast<std::uint16_t>(factor));
+          a_.madd_w(rd, 0, 2, rd);
+        }
+        if (dst_m) {
+          a_.strb_off(rd, R_P, b.off2);
+        } else {
           dirty_mask |= (1U << rd);
         }
         break;
       }
       case Op::DivMod:
-        emit_divmod_core(b, true, &rmap, &dirty_mask);
+        emit_divmod_core(b, true, &rmap, &dirty_mask, mem_cond);
         break;
       case Op::JumpIfZero: {
         const std::uint32_t cr = rmap.at(b.off);
@@ -1492,10 +1716,12 @@ class JitCompiler {
         const auto end_k = static_cast<std::size_t>(b.arg);
         const BranchFixup sk = emit_skip_if(cr, true, end_k - k);
         const std::uint32_t pre = dirty_mask;
-        const std::uint32_t inner_w = written_reg_mask(k + 1, end_k - 1, rmap);
+        const std::uint32_t inner_w =
+            written_reg_mask(k + 1, end_k - 1, rmap, carry_hi_regs);
         istack.push_back({.skip = sk,
                           .body_pos = a_.pos(),
                           .cond_reg = cr,
+                          .cond_off = b.off,
                           .pre_dirty = pre});
         dirty_mask = (pre | inner_w) & ~(1U << cr);
         break;
@@ -1504,34 +1730,48 @@ class JitCompiler {
         const InnerFrame fr = istack.back();
         istack.pop_back();
         ensure_clean(fr.cond_reg, dirty_mask);
-        // Внутренний цикл без Move/IO: poll проверяется на внешнем цикле.
         emit_backedge(fr.cond_reg, fr.body_pos, false);
         patch_fixup(fr.skip, a_.pos());
         dirty_mask = (fr.pre_dirty | dirty_mask) & ~(1U << fr.cond_reg);
         break;
       }
-      case Op::IfNonZero: {
-        const std::uint32_t cr = rmap.at(b.off);
-        ensure_clean(cr, dirty_mask);
+      case Op::IfNonZero:
+      case Op::IfZero:
+      case Op::IfGe:
+      case Op::IfOdd: {
+        if (const std::size_t e = try_emit_branchless_if(
+                k, rmap, dirty_mask, mem_cond, carry_hi_regs);
+            e != 0) {
+          k = e;
+          break;
+        }
         const auto target_k = static_cast<std::size_t>(b.arg);
-        const BranchFixup sk = emit_skip_if(cr, true, target_k - k);
-        istack.push_back({.skip = sk, .cond_reg = cr, .pre_dirty = dirty_mask});
-        break;
-      }
-      case Op::IfZero: {
-        const std::uint32_t cr = rmap.at(b.off);
-        ensure_clean(cr, dirty_mask);
-        const auto target_k = static_cast<std::size_t>(b.arg);
-        const BranchFixup sk = emit_skip_if(cr, false, target_k - k);
-        istack.push_back({.skip = sk, .cond_reg = cr, .pre_dirty = dirty_mask});
-        break;
-      }
-      case Op::IfGe: {
-        const std::uint32_t cr = rmap.at(b.off);
-        ensure_clean(cr, dirty_mask);
-        const auto target_k = static_cast<std::size_t>(b.arg);
-        const BranchFixup sk = emit_skip_if_lt(cr, b.flags, target_k - k);
-        istack.push_back({.skip = sk, .cond_reg = cr, .pre_dirty = dirty_mask});
+        const bool cm = is_mem(b.off);
+        std::uint32_t cr = 0;
+        if (cm) {
+          a_.ldrb_off(0, R_P, b.off);
+          cr = 0;
+        } else {
+          cr = rmap.at(b.off);
+          if (b.op != Op::IfOdd) {
+            ensure_clean(cr, dirty_mask);
+          }
+        }
+        BranchFixup sk{};
+        if (b.op == Op::IfNonZero) {
+          sk = emit_skip_if(cr, true, target_k - k);
+        } else if (b.op == Op::IfZero) {
+          sk = emit_skip_if(cr, false, target_k - k);
+        } else if (b.op == Op::IfGe) {
+          sk = emit_skip_if_lt(cr, b.flags, target_k - k);
+        } else {
+          sk = emit_skip_if_even(cr, target_k - k);
+        }
+        istack.push_back({.skip = sk,
+                          .cond_reg = cr,
+                          .cond_off = b.off,
+                          .cond_is_mem = cm,
+                          .pre_dirty = dirty_mask});
         break;
       }
       case Op::Else: {
@@ -1557,8 +1797,8 @@ class JitCompiler {
     }
   }
 
-  // Промоция strided-циклов `while (p[t]) { body; p += s; }` с переносом
-  // carried-ячеек в регистрах (аналог try_strided из codegen.cppm).
+  // Промоция strided-циклов `while (p[t]) { body; p += s; }` с def_written,
+  // skip_store, deferred_carry и mem_cond (аналог try_strided из codegen.cppm).
   [[nodiscard]] bool try_emit_strided_loop(const std::size_t open_idx) {
     const auto close_idx = static_cast<std::size_t>(ir_[open_idx].arg);
     if (ir_[close_idx].op != Op::MoveJnz || close_idx - open_idx > 2000) {
@@ -1576,25 +1816,45 @@ class JitCompiler {
     std::set<int> reads;
     std::set<int> writes;
     std::set<int> uncond;
+    std::set<int> uncond_writes;
+    std::set<int> def_written;
     std::set<int> cond_cells;
+    std::unordered_map<int, int> add_count;
+    std::set<int> non_add_touched;
+
     reads.insert(cond_off);
     uncond.insert(cond_off);
+    non_add_touched.insert(cond_off);
 
     bool has_divmod = false;
     int nested = 0;
 
     const auto note = [&](const int off, const bool is_read,
-                          const bool is_write) {
-      if (is_read) {
-        reads.insert(off);
-      }
-      if (is_write) {
-        writes.insert(off);
+                          const bool is_write, const bool is_overwrite,
+                          const bool is_plain_add) {
+      if (is_plain_add) {
+        ++add_count[off];
+      } else {
+        non_add_touched.insert(off);
       }
       if (nested == 0) {
         uncond.insert(off);
       } else {
         cond_cells.insert(off);
+      }
+      if (is_read && !def_written.contains(off)) {
+        reads.insert(off);
+      }
+      if (is_write) {
+        writes.insert(off);
+        if (nested == 0) {
+          uncond_writes.insert(off);
+          if (is_overwrite) {
+            def_written.insert(off);
+          }
+        } else if (!def_written.contains(off)) {
+          reads.insert(off);
+        }
       }
     };
 
@@ -1602,36 +1862,42 @@ class JitCompiler {
       const Ir &b = ir_[k];
       switch (b.op) {
       case Op::Add:
-        note(b.off, true, true);
+        note(b.off, true, true, false, mod256(b.arg) != 0);
         break;
       case Op::Set:
-        note(b.off, nested > 0, true);
+        note(b.off, false, true, true, false);
         break;
       case Op::MulAdd:
       case Op::MulAddClear:
-        note(b.off, true, b.op == Op::MulAddClear);
-        note(b.off2, true, true);
+        note(b.off, true, b.op == Op::MulAddClear, false, false);
+        note(b.off2, true, true, false, false);
+        break;
+      case Op::ShrAdd:
+      case Op::AndAdd:
+        note(b.off, true, false, false, false);
+        note(b.off2, true, true, false, false);
         break;
       case Op::MulCells:
-        note(b.off, true, false);
-        note(b.off2, true, true);
-        note(b.off3, true, false);
+        note(b.off, true, false, false, false);
+        note(b.off2, true, true, false, false);
+        note(b.off3, true, false, false, false);
         break;
       case Op::DivMod:
         has_divmod = true;
-        note(b.off, true, true);
-        note(b.off2, true, true);
+        note(b.off, true, true, false, false);
+        note(b.off2, true, true, false, false);
         if (divmod_has_r(b.flags)) {
-          note(b.off3, true, true);
+          note(b.off3, true, true, false, false);
         }
         if (divmod_has_q(b.flags)) {
-          note(b.off4, true, true);
+          note(b.off4, true, true, false, false);
         }
         break;
       case Op::IfNonZero:
       case Op::IfZero:
       case Op::IfGe:
-        note(b.off, true, false);
+      case Op::IfOdd:
+        note(b.off, true, false, false, false);
         ++nested;
         break;
       case Op::Else:
@@ -1649,17 +1915,64 @@ class JitCompiler {
 
     const int min_u = *uncond.begin();
     const int max_u = *uncond.rbegin();
+
+    std::map<int, int> carry_hi_to_base;
+    std::set<int> carry_bases;
+    std::set<int> mem_cond;
+
     for (const int o : cond_cells) {
-      if (o < min_u || o > max_u) {
+      if ((o >= min_u && o <= max_u) || uncond.contains(o)) {
+        continue;
+      }
+      const std::int64_t base64 = static_cast<std::int64_t>(o) - s;
+      if (!non_add_touched.contains(o) && add_count[o] == 1 &&
+          base64 >= std::numeric_limits<int>::min() &&
+          base64 <= std::numeric_limits<int>::max()) {
+        const int base = static_cast<int>(base64);
+        const std::int64_t base_prev = static_cast<std::int64_t>(base) - s;
+        const bool base_is_carried_in =
+            base_prev >= std::numeric_limits<int>::min() &&
+            base_prev <= std::numeric_limits<int>::max() &&
+            writes.contains(static_cast<int>(base_prev));
+        if (base != cond_off && o != cond_off && uncond.contains(base) &&
+            !def_written.contains(base) && !base_is_carried_in) {
+          carry_hi_to_base[o] = base;
+          carry_bases.insert(base);
+          continue;
+        }
+      }
+      const std::int64_t om = static_cast<std::int64_t>(o) - s;
+      const std::int64_t op = static_cast<std::int64_t>(o) + s;
+      const auto touched = [&](const std::int64_t x) -> bool {
+        if (x < std::numeric_limits<int>::min() ||
+            x > std::numeric_limits<int>::max()) {
+          return false;
+        }
+        const int ix = static_cast<int>(x);
+        return reads.contains(ix) || writes.contains(ix);
+      };
+      if (touched(om) || touched(op)) {
         return false;
       }
+      mem_cond.insert(o);
+    }
+
+    for (const auto &[hi, base] : carry_hi_to_base) {
+      reads.erase(hi);
+      writes.erase(hi);
+      reads.insert(base);
+      writes.insert(base);
+    }
+    for (const int o : mem_cond) {
+      reads.erase(o);
+      writes.erase(o);
     }
 
     std::set<int> all = reads;
     all.insert(writes.begin(), writes.end());
     const std::size_t reg_limit =
         has_divmod ? kPromoLimitDivMod : kPromoRegs.size();
-    if (all.size() > reg_limit) {
+    if (all.size() + carry_bases.size() > reg_limit) {
       return false;
     }
 
@@ -1667,9 +1980,29 @@ class JitCompiler {
     for (const int o : writes) {
       const std::int64_t prev = static_cast<std::int64_t>(o) - s;
       if (prev >= std::numeric_limits<int>::min() &&
-          prev <= std::numeric_limits<int>::max() &&
-          reads.contains(static_cast<int>(prev))) {
-        carried.insert(static_cast<int>(prev));
+          prev <= std::numeric_limits<int>::max()) {
+        const int ip = static_cast<int>(prev);
+        if (reads.contains(ip) && !carry_bases.contains(ip)) {
+          carried.insert(ip);
+        }
+      }
+    }
+
+    std::set<int> skip_store;
+    std::map<int, int> exit_store;
+    for (const int o : writes) {
+      if (carry_bases.contains(o)) {
+        continue;
+      }
+      const std::int64_t dst64 = static_cast<std::int64_t>(o) - s;
+      if (dst64 >= std::numeric_limits<int>::min() &&
+          dst64 <= std::numeric_limits<int>::max()) {
+        const int dst = static_cast<int>(dst64);
+        if (dst != o && carried.contains(dst) && uncond_writes.contains(dst) &&
+            !skip_store.contains(dst) && !exit_store.contains(o)) {
+          skip_store.insert(o);
+          exit_store[dst] = dst;
+        }
       }
     }
 
@@ -1680,6 +2013,14 @@ class JitCompiler {
     std::size_t ridx = 0;
     for (const int o : all) {
       rmap.emplace(o, kPromoRegs[ridx++]);
+    }
+    std::map<int, std::uint32_t> cmap;
+    for (const int b : carry_bases) {
+      cmap.emplace(b, kPromoRegs[ridx++]);
+    }
+    std::map<int, std::uint32_t> carry_hi_regs;
+    for (const auto &[hi, base] : carry_hi_to_base) {
+      carry_hi_regs.emplace(hi, cmap.at(base));
     }
 
     const std::uint32_t cond_r = rmap.at(cond_off);
@@ -1692,6 +2033,9 @@ class JitCompiler {
         a_.ldrb_off(rmap.at(o), R_P, o);
       }
     }
+    for (const int b : carry_bases) {
+      a_.movz_w(cmap.at(b), 0);
+    }
 
     const std::size_t body_pos = a_.pos();
     std::uint32_t dirty_mask = 0;
@@ -1703,14 +2047,28 @@ class JitCompiler {
 
     for (const int o : reads) {
       if (o != cond_off && !carried.contains(o)) {
-        a_.ldrb_off(rmap.at(o), R_P, o);
+        const std::uint32_t r = rmap.at(o);
+        if (carry_bases.contains(o)) {
+          const std::uint32_t cr = cmap.at(o);
+          a_.ldrb_off(r, R_P, o);
+          a_.add_w(r, r, cr);
+          a_.movz_w(cr, 0);
+          dirty_mask |= (1U << r);
+          dirty_mask &= ~(1U << cr);
+        } else {
+          a_.ldrb_off(r, R_P, o);
+        }
       }
     }
 
-    emit_promoted_body(open_idx + 1, close_idx, rmap, dirty_mask);
+    emit_promoted_body(open_idx + 1, close_idx, rmap, dirty_mask,
+                       mem_cond.empty() ? nullptr : &mem_cond,
+                       carry_hi_regs.empty() ? nullptr : &carry_hi_regs);
 
     for (const int o : writes) {
-      a_.strb_off(rmap.at(o), R_P, o);
+      if (!skip_store.contains(o)) {
+        a_.strb_off(rmap.at(o), R_P, o);
+      }
     }
 
     std::vector<int> order(writes.begin(), writes.end());
@@ -1743,6 +2101,21 @@ class JitCompiler {
     }
 
     emit_backedge(cond_r, body_pos, true);
+
+    for (const auto &[dst, _] : exit_store) {
+      (void)_;
+      a_.strb_off(rmap.at(dst), R_P, dst);
+    }
+    for (const int b : carry_bases) {
+      const std::uint32_t cr = cmap.at(b);
+      a_.uxtb(cr, cr);
+      const std::size_t skip_c = a_.emit_cbz_placeholder(cr);
+      a_.ldrb_off(0, R_P, b);
+      a_.add_w(0, 0, cr);
+      a_.strb_off(0, R_P, b);
+      a_.patch_imm19(skip_c, a_.pos());
+    }
+
     patch_fixup(skip_outer, a_.pos());
     return true;
   }
@@ -1803,6 +2176,11 @@ class JitCompiler {
         touch(body.off, true, body.op == Op::MulAddClear, false);
         touch(body.off2, true, true, false);
         break;
+      case Op::ShrAdd:
+      case Op::AndAdd:
+        touch(body.off, true, false, false);
+        touch(body.off2, true, true, false);
+        break;
       case Op::MulCells:
         touch(body.off, true, false, false);
         touch(body.off2, true, true, false);
@@ -1830,6 +2208,7 @@ class JitCompiler {
       case Op::IfNonZero:
       case Op::IfZero:
       case Op::IfGe:
+      case Op::IfOdd:
         touch(body.off, true, false, false);
         ++nested;
         break;
@@ -1908,55 +2287,70 @@ class JitCompiler {
     return true;
   }
 
-  void emit_inline_scan(const int s) {
-    const std::int64_t a = std::llabs(static_cast<std::int64_t>(s));
+  [[nodiscard]] static constexpr std::size_t
+  neon_scan_abi_offset(const int s) noexcept {
+    switch (s) {
+    case 1:
+      return offsetof(JitAbi, fn_scan_r1);
+    case -1:
+      return offsetof(JitAbi, fn_scan_l1);
+    case 2:
+      return offsetof(JitAbi, fn_scan_p2);
+    case -2:
+      return offsetof(JitAbi, fn_scan_n2);
+    case 3:
+      return offsetof(JitAbi, fn_scan_p3);
+    case -3:
+      return offsetof(JitAbi, fn_scan_n3);
+    case 4:
+      return offsetof(JitAbi, fn_scan_p4);
+    case -4:
+      return offsetof(JitAbi, fn_scan_n4);
+    case 8:
+      return offsetof(JitAbi, fn_scan_p8);
+    case -8:
+      return offsetof(JitAbi, fn_scan_n8);
+    default:
+      return 0;
+    }
+  }
 
-    if (a >= 1 && a <= 16) {
-      const int inline_steps = (a >= 5 && a != 8) ? 4 : 3;
-      std::array<std::size_t, 4> hits{};
+  void emit_inline_scan(const int s) {
+    if (const std::size_t abi_off = neon_scan_abi_offset(s); abi_off != 0) {
+      const auto a =
+          static_cast<std::uint32_t>(std::llabs(static_cast<std::int64_t>(s)));
 
       a_.ldrb_off(0, R_P, 0);
       const std::size_t hit0 = a_.emit_cbz_placeholder(0);
+      a_.ldrb_off(1, R_P, s);
+      const std::size_t hit1 = a_.emit_cbz_placeholder(1);
+      a_.ldrb_off(2, R_P, s * 2);
+      const std::size_t hit2 = a_.emit_cbz_placeholder(2);
 
-      for (int k = 1; k < inline_steps; ++k) {
-        a_.ldrb_off(0, R_P, k * s);
-        hits[static_cast<std::size_t>(k)] = a_.emit_cbz_placeholder(0);
-      }
-
-      const auto step_bytes = static_cast<std::uint32_t>(inline_steps * a);
       if (s > 0) {
-        a_.add_x_imm(0, R_P, step_bytes);
+        a_.add_x_imm(0, R_P, a * 3U);
       } else {
-        a_.sub_x_imm(0, R_P, step_bytes);
+        a_.sub_x_imm(0, R_P, a * 3U);
       }
-      const std::size_t table_off =
-          (s > 0 ? offsetof(JitAbi, fn_scan_pos)
-                 : offsetof(JitAbi, fn_scan_neg)) +
-          static_cast<std::size_t>(a) * sizeof(ScanFn);
-      a_.ldr_x_uoff(R_IP0, R_ABI, table_off);
+      a_.ldr_x_uoff(R_IP0, R_ABI, abi_off);
       a_.blr(R_IP0);
       a_.mov_x(R_P, 0);
       const std::size_t done_from_slow = a_.emit_b_placeholder();
 
-      std::array<std::size_t, 4> done_from_hit{};
-      for (int k = 1; k < inline_steps; ++k) {
-        a_.patch_imm19(hits[static_cast<std::size_t>(k)], a_.pos());
-        a_.add_p(k * s);
-        if (k + 1 < inline_steps) {
-          done_from_hit[static_cast<std::size_t>(k)] = a_.emit_b_placeholder();
-        }
-      }
+      a_.patch_imm19(hit1, a_.pos());
+      a_.add_p(s);
+      const std::size_t done_from_hit1 = a_.emit_b_placeholder();
+
+      a_.patch_imm19(hit2, a_.pos());
+      a_.add_p(s * 2);
 
       const std::size_t done_pos = a_.pos();
       a_.patch_imm19(hit0, done_pos);
       a_.patch_b26(done_from_slow, done_pos);
-      for (int k = 1; k + 1 < inline_steps; ++k) {
-        a_.patch_b26(done_from_hit[static_cast<std::size_t>(k)], done_pos);
-      }
+      a_.patch_b26(done_from_hit1, done_pos);
       return;
     }
 
-    // Произвольный страйд |s| > 16: инлайн 4x-развёртка без blr.
     const bool can_unroll4 =
         (s > 0 && static_cast<std::int64_t>(s) * 3 <= 4095) ||
         (s < 0 && static_cast<std::int64_t>(s) * 3 >= -256);
@@ -1964,12 +2358,12 @@ class JitCompiler {
       const std::size_t loop_pos = a_.pos();
       a_.ldrb_off(0, R_P, 0);
       const std::size_t hit0 = a_.emit_cbz_placeholder(0);
-      a_.ldrb_off(0, R_P, s);
-      const std::size_t hit1 = a_.emit_cbz_placeholder(0);
-      a_.ldrb_off(0, R_P, s * 2);
-      const std::size_t hit2 = a_.emit_cbz_placeholder(0);
-      a_.ldrb_off(0, R_P, s * 3);
-      const std::size_t hit3 = a_.emit_cbz_placeholder(0);
+      a_.ldrb_off(1, R_P, s);
+      const std::size_t hit1 = a_.emit_cbz_placeholder(1);
+      a_.ldrb_off(2, R_P, s * 2);
+      const std::size_t hit2 = a_.emit_cbz_placeholder(2);
+      a_.ldrb_off(3, R_P, s * 3);
+      const std::size_t hit3 = a_.emit_cbz_placeholder(3);
       a_.add_p(s * 4);
       a_.emit_b_to(loop_pos);
 
@@ -2117,23 +2511,30 @@ public:
         break;
       }
       case Op::IfNonZero: {
-        cache_.flush_and_load_w0(in.off);
+        const std::uint32_t cr = cache_.flush_dirty_and_get_clean_reg(in.off);
         const auto target_idx = static_cast<std::size_t>(in.arg);
-        const BranchFixup sk = emit_skip_if(0, true, target_idx - i);
+        const BranchFixup sk = emit_skip_if(cr, true, target_idx - i);
         stack.push_back({.skip = sk, .body_pos = 0, .cond_off = in.off});
         break;
       }
       case Op::IfZero: {
-        cache_.flush_and_load_w0(in.off);
+        const std::uint32_t cr = cache_.flush_dirty_and_get_clean_reg(in.off);
         const auto target_idx = static_cast<std::size_t>(in.arg);
-        const BranchFixup sk = emit_skip_if(0, false, target_idx - i);
+        const BranchFixup sk = emit_skip_if(cr, false, target_idx - i);
         stack.push_back({.skip = sk, .body_pos = 0, .cond_off = in.off});
         break;
       }
       case Op::IfGe: {
-        cache_.flush_and_load_w0(in.off);
+        const std::uint32_t cr = cache_.flush_dirty_and_get_clean_reg(in.off);
         const auto target_idx = static_cast<std::size_t>(in.arg);
-        const BranchFixup sk = emit_skip_if_lt(0, in.flags, target_idx - i);
+        const BranchFixup sk = emit_skip_if_lt(cr, in.flags, target_idx - i);
+        stack.push_back({.skip = sk, .body_pos = 0, .cond_off = in.off});
+        break;
+      }
+      case Op::IfOdd: {
+        const std::uint32_t cr = cache_.flush_dirty_and_get_clean_reg(in.off);
+        const auto target_idx = static_cast<std::size_t>(in.arg);
+        const BranchFixup sk = emit_skip_if_even(cr, target_idx - i);
         stack.push_back({.skip = sk, .body_pos = 0, .cond_off = in.off});
         break;
       }
@@ -2153,6 +2554,12 @@ public:
       case Op::MulAdd:
       case Op::MulAddClear:
         cache_.emit_mul_add(in.off, in.off2, in.arg, in.op == Op::MulAddClear);
+        break;
+      case Op::ShrAdd:
+        cache_.emit_shr_add(in.off, in.off2, in.flags, in.arg);
+        break;
+      case Op::AndAdd:
+        cache_.emit_and_add(in.off, in.off2, in.flags, in.arg);
         break;
       case Op::MulCells:
         cache_.emit_mul_cells(in.off, in.off3, in.off2, in.arg);
@@ -2304,20 +2711,16 @@ export namespace bf {
       .fn_poll = jit_helper_poll,
       .fn_clear_r1 = jit_clear_r1,
       .fn_clear_l1 = jit_clear_l1,
-      .fn_scan_pos = {nullptr, jit_scan_r1, jit_scan_p2, jit_scan_p3,
-                      jit_scan_p4, jit_scan_tbl_pos<5>, jit_scan_tbl_pos<6>,
-                      jit_scan_tbl_pos<7>, jit_scan_p8, jit_scan_tbl_pos<9>,
-                      jit_scan_tbl_pos<10>, jit_scan_tbl_pos<11>,
-                      jit_scan_tbl_pos<12>, jit_scan_tbl_pos<13>,
-                      jit_scan_tbl_pos<14>, jit_scan_tbl_pos<15>,
-                      jit_scan_tbl_pos<16>},
-      .fn_scan_neg = {nullptr, jit_scan_l1, jit_scan_n2, jit_scan_n3,
-                      jit_scan_n4, jit_scan_tbl_neg<5>, jit_scan_tbl_neg<6>,
-                      jit_scan_tbl_neg<7>, jit_scan_n8, jit_scan_tbl_neg<9>,
-                      jit_scan_tbl_neg<10>, jit_scan_tbl_neg<11>,
-                      jit_scan_tbl_neg<12>, jit_scan_tbl_neg<13>,
-                      jit_scan_tbl_neg<14>, jit_scan_tbl_neg<15>,
-                      jit_scan_tbl_neg<16>},
+      .fn_scan_r1 = jit_scan_r1,
+      .fn_scan_l1 = jit_scan_l1,
+      .fn_scan_p2 = jit_scan_p2,
+      .fn_scan_n2 = jit_scan_n2,
+      .fn_scan_p3 = jit_scan_p3,
+      .fn_scan_n3 = jit_scan_n3,
+      .fn_scan_p4 = jit_scan_p4,
+      .fn_scan_n4 = jit_scan_n4,
+      .fn_scan_p8 = jit_scan_p8,
+      .fn_scan_n8 = jit_scan_n8,
   };
 
   if (state.committed && line_buffered &&

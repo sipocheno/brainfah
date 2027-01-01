@@ -452,7 +452,7 @@ plan_build(const std::string_view program, const Config &cfg,
   h.update_field(pgo_fp);
   h.update_field(tag);
   h.update_field(cfg.tag());
-  h.update_field("codegen-v24");
+  h.update_field("codegen-v27");
   const std::string key = h.hex();
 
   const bool obj = obj_mode_enabled(tc, cfg, extra);
@@ -648,6 +648,64 @@ spawn_compile(const BuildPlan &plan,
     if (!marker_to_remove.empty()) {
       std::error_code ec;
       fs::remove(marker_to_remove, ec);
+    }
+    ::_exit(ok ? 0 : 1);
+  }
+  ::setpgid(pid, pid);
+  return pid;
+}
+void cleanup_child_build_files(const std::string_view lib_path,
+                               const pid_t child_pid) noexcept {
+  std::error_code ec;
+  const std::filesystem::path p{lib_path};
+  const std::filesystem::path dir = p.parent_path();
+  const std::string prefix =
+      std::format("{}_{}.", p.stem().string(), static_cast<long>(child_pid));
+  for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+    if (ec) {
+      break;
+    }
+    const std::string name = entry.path().filename().string();
+    if (name.starts_with(prefix)) {
+      std::error_code rm_ec;
+      std::filesystem::remove(entry.path(), rm_ec);
+    }
+  }
+}
+
+[[nodiscard]] pid_t
+spawn_compile_async(const std::string_view program, const Config &cfg,
+                    const bool no_cache, const bool no_parallel,
+                    const ProgramIr *prebuilt,
+                    const std::filesystem::path &marker_to_remove = {}) {
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    return -1;
+  }
+  if (pid == 0) {
+    ::setpgid(0, 0);
+    const int dn = ::open("/dev/null", O_RDWR);
+    if (dn >= 0) {
+      ::dup2(dn, STDIN_FILENO);
+      ::dup2(dn, STDOUT_FILENO);
+      ::dup2(dn, STDERR_FILENO);
+      if (dn > STDERR_FILENO) {
+        ::close(dn);
+      }
+    }
+    bool ok = false;
+    BuildPlan child_plan;
+    try {
+      child_plan = plan_build(program, cfg, no_cache, no_parallel, {}, {},
+                              prebuilt, true);
+      ok = child_plan.cached || execute_plan(child_plan);
+    } catch (...) {
+      remove_plan_files(child_plan);
+      ok = false;
+    }
+    if (!marker_to_remove.empty()) {
+      std::error_code ec;
+      std::filesystem::remove(marker_to_remove, ec);
     }
     ::_exit(ok ? 0 : 1);
   }

@@ -232,16 +232,9 @@ void upgrade_in_background(const std::string_view program, const Config &cfg,
     }
     write_file_exact(marker, "1\n");
     created_marker = true;
-
-    const BuildPlan plan =
-        plan_build(program, cfg, false, no_parallel, {}, {}, prebuilt, true);
-    if (plan.cached) {
+    if (spawn_compile_async(program, cfg, false, no_parallel, prebuilt,
+                            marker) < 0) {
       fs::remove(marker, ec);
-      return;
-    }
-    if (spawn_compile(plan, marker) < 0) {
-      fs::remove(marker, ec);
-      remove_plan_files(plan);
     }
   } catch (const std::exception &) {
     if (created_marker) {
@@ -488,18 +481,23 @@ void run_tiered(const std::string_view program, const bool no_cache,
   BuildPlan plan;
   try {
     plan = plan_build(program, ctx.cfg, no_cache, ctx.no_parallel, {}, {},
-                      &prog, true);
+                      &prog, false);
   } catch (const std::exception &e) {
     run_tier0_only(program, e.what(), ctx, &prog);
+    return;
+  }
+  if (plan.cached) {
+    const auto lib = load_library_or_recover(plan.lib, ctx);
+    run_native(*lib, ctx.stdin_buf);
     return;
   }
 
   const auto t0 = std::chrono::steady_clock::now();
   Race race;
   race.start_time = t0;
-  race.pid = spawn_compile(plan);
+  race.pid =
+      spawn_compile_async(program, ctx.cfg, no_cache, ctx.no_parallel, &prog);
   if (race.pid < 0) {
-    remove_plan_files(plan);
     build_and_run_sync();
     return;
   }
@@ -521,7 +519,7 @@ void run_tiered(const std::string_view program, const bool no_cache,
     if (no_cache || env_has("BF_NO_UPGRADE") || secs < 0.08) {
       ::kill(-race.pid, SIGKILL);
       (void)waitpid_retry(race.pid, nullptr);
-      remove_plan_files(plan);
+      cleanup_child_build_files(plan.lib, race.pid);
     }
   }
 }

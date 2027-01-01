@@ -180,6 +180,43 @@ namespace bf::detail {
         ++cur;
         break;
       }
+      case Op::ShrAdd: {
+        const std::ptrdiff_t src = ptr + off;
+        const std::ptrdiff_t dst = ptr + off2;
+        if (!in_bounds(src) || !in_bounds(dst)) {
+          ok = false;
+          break;
+        }
+        const std::uint8_t sval = tape[static_cast<std::size_t>(src)];
+        const unsigned part = static_cast<unsigned>(sval) >> flags;
+        if (part != 0) {
+          const auto nv = static_cast<std::uint8_t>(
+              tape[static_cast<std::size_t>(dst)] +
+              static_cast<unsigned int>(mod256(arg)) * part);
+          write_cell(dst, nv);
+        }
+        ++cur;
+        break;
+      }
+      case Op::AndAdd: {
+        const std::ptrdiff_t src = ptr + off;
+        const std::ptrdiff_t dst = ptr + off2;
+        if (!in_bounds(src) || !in_bounds(dst)) {
+          ok = false;
+          break;
+        }
+        const std::uint8_t sval = tape[static_cast<std::size_t>(src)];
+        const unsigned part = static_cast<unsigned>(sval) & flags;
+        if (part != 0) {
+          const auto nv = static_cast<std::uint8_t>(
+              tape[static_cast<std::size_t>(dst)] +
+              static_cast<unsigned int>(mod256(arg)) * part);
+          write_cell(dst, nv);
+        }
+        ++cur;
+        break;
+      }
+
       case Op::DivMod: {
         const std::ptrdiff_t ni = ptr + off;
         const std::ptrdiff_t ci = ptr + off2;
@@ -248,6 +285,20 @@ namespace bf::detail {
         }
         break;
       }
+      case Op::IfOdd: {
+        const std::ptrdiff_t idx = ptr + off;
+        if (!in_bounds(idx)) {
+          ok = false;
+          break;
+        }
+        if ((tape[static_cast<std::size_t>(idx)] & 1U) == 0U) {
+          cur = static_cast<std::size_t>(arg) + 1;
+        } else {
+          ++cur;
+        }
+        break;
+      }
+
       case Op::Else:
         cur = static_cast<std::size_t>(arg) + 1;
         break;

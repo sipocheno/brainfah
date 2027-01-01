@@ -21,12 +21,16 @@ struct Chunk {
 };
 
 [[nodiscard]] constexpr bool is_neon_stride(const int s) noexcept {
-  const int a = s > 0 ? s : -s;
-  return a >= 2 && a <= 16;
+  return s == 2 || s == -2 || s == 3 || s == -3 || s == 4 || s == -4 ||
+         s == 8 || s == -8;
 }
 
 [[nodiscard]] std::string make_reg(const int off) {
   return off >= 0 ? std::format("r_p{}", off) : std::format("r_m{}", -off);
+}
+
+[[nodiscard]] std::string make_carry(const int off) {
+  return off >= 0 ? std::format("c_p{}", off) : std::format("c_m{}", -off);
 }
 
 [[nodiscard]] std::string make_tmp(const int off) {
@@ -53,7 +57,8 @@ void emit_neon_stride_helper(std::string &out, const int s) {
     if (s > 0) {
       out += std::format(
           "#ifdef __aarch64__\n"
-          "__attribute__((noinline)) static u8 *bf_scan_p{}_slow(u8 *p) {{\n"
+          "__attribute__((noinline, pure)) static u8 *bf_scan_p{}_slow(u8 *p) "
+          "{{\n"
           "    for (;;) {{\n"
           "        if (((uintptr_t)p & 4095u) <= {}u) {{\n"
           "            uint64_t mask;\n"
@@ -88,7 +93,8 @@ void emit_neon_stride_helper(std::string &out, const int s) {
     } else {
       out += std::format(
           "#ifdef __aarch64__\n"
-          "__attribute__((noinline)) static u8 *bf_scan_n{}_slow(u8 *p) {{\n"
+          "__attribute__((noinline, pure)) static u8 *bf_scan_n{}_slow(u8 *p) "
+          "{{\n"
           "    for (;;) {{\n"
           "        uintptr_t off = (uintptr_t)p & 4095u;\n"
           "        if (off >= {}u && off <= {}u) {{\n"
@@ -131,7 +137,8 @@ void emit_neon_stride_helper(std::string &out, const int s) {
     if (s > 0) {
       out +=
           "#ifdef __aarch64__\n"
-          "__attribute__((noinline)) static u8 *bf_scan_p8_slow(u8 *p) {\n"
+          "__attribute__((noinline, pure)) static u8 *bf_scan_p8_slow(u8 *p) "
+          "{\n"
           "    for (;;) {\n"
           "        if (((uintptr_t)p & 4095u) <= 4032u) {\n"
           "            uint64_t mask;\n"
@@ -165,7 +172,8 @@ void emit_neon_stride_helper(std::string &out, const int s) {
     } else {
       out +=
           "#ifdef __aarch64__\n"
-          "__attribute__((noinline)) static u8 *bf_scan_n8_slow(u8 *p) {\n"
+          "__attribute__((noinline, pure)) static u8 *bf_scan_n8_slow(u8 *p) "
+          "{\n"
           "    for (;;) {\n"
           "        uintptr_t off = (uintptr_t)p & 4095u;\n"
           "        if (off >= 56u && off <= 4088u) {\n"
@@ -199,117 +207,27 @@ void emit_neon_stride_helper(std::string &out, const int s) {
           "}\n"
           "#endif\n\n";
     }
-    return;
   }
+}
 
-  // Страйды 5..7 и 9..16: одна 64-байтная загрузка ld1 + 4-регистровый tbl.
-  const int k = 1 + 63 / a;
-  const int step = k * a;
-  const bool wide16 = (k > 8);
-  const int pad_idx = (s > 0) ? 0 : 63;
+void emit_unrolled_stride_helper(std::string &out, const int s,
+                                 const int unroll) {
+  const std::int64_t a = std::llabs(static_cast<std::int64_t>(s));
+  const char *dir = s > 0 ? "p" : "n";
 
-  std::string tbl_init;
-  for (int j = 0; j < 16; ++j) {
-    if (j != 0) {
-      tbl_init += ", ";
+  std::string body;
+  for (int k = 0; k < unroll; ++k) {
+    const std::int64_t d = static_cast<std::int64_t>(k) * s;
+    if (d == 0) {
+      body += "if (!p[0]) return p; ";
+    } else {
+      body += std::format("if (!p[{}]) return p + {}; ", d, d);
     }
-    int v = pad_idx;
-    if (j < k) {
-      v = (s > 0) ? (j * a) : (63 - j * a);
-    } else if (!wide16 && j >= 8) {
-      v = 0;
-    }
-    tbl_init += std::format("{}", v);
   }
-
-  const char *asm_body =
-      wide16 ? "\"ld1 {v0.16b, v1.16b, v2.16b, v3.16b}, [%1]\\n\\t\"\n"
-               "                \"tbl v4.16b, {v0.16b, v1.16b, v2.16b, "
-               "v3.16b}, %2.16b\\n\\t\"\n"
-               "                \"cmeq v4.16b, v4.16b, #0\\n\\t\"\n"
-               "                \"shrn v4.8b, v4.8h, #4\\n\\t\"\n"
-               "                \"fmov %0, d4\""
-             : "\"ld1 {v0.16b, v1.16b, v2.16b, v3.16b}, [%1]\\n\\t\"\n"
-               "                \"tbl v4.8b, {v0.16b, v1.16b, v2.16b, "
-               "v3.16b}, %2.8b\\n\\t\"\n"
-               "                \"cmeq v4.8b, v4.8b, #0\\n\\t\"\n"
-               "                \"fmov %0, d4\"";
-  const int shift_bits = wide16 ? 2 : 3;
-
-  if (s > 0) {
-    out += std::format(
-        "#ifdef __aarch64__\n"
-        "__attribute__((noinline)) static u8 *bf_scan_p{}_slow(u8 *p) {{\n"
-        "    const v16u8 idx = {{{}}};\n"
-        "    for (;;) {{\n"
-        "        if (((uintptr_t)p & 4095u) <= 4032u) {{\n"
-        "            uint64_t mask;\n"
-        "            __asm__(\n"
-        "                {}\n"
-        "                : \"=r\"(mask) : \"r\"(p), \"w\"(idx)\n"
-        "                : \"v0\", \"v1\", \"v2\", \"v3\", \"v4\", "
-        "\"memory\");\n"
-        "            if (mask != 0) return p + "
-        "((size_t)(__builtin_ctzll(mask) >> {}) * {}u);\n"
-        "            p += {};\n"
-        "        }} else {{\n"
-        "            if (*p == 0) return p;\n"
-        "            p += {};\n"
-        "        }}\n"
-        "    }}\n"
-        "}}\n"
-        "static inline __attribute__((always_inline)) u8 *bf_scan_p{}(u8 *p) "
-        "{{\n"
-        "    if (!p[0]) return p;\n"
-        "    if (!p[{}]) return p + {};\n"
-        "    if (!p[{}]) return p + {};\n"
-        "    if (!p[{}]) return p + {};\n"
-        "    return bf_scan_p{}_slow(p + {});\n"
-        "}}\n"
-        "#else\n"
-        "static inline u8 *bf_scan_p{}(u8 *p) {{ while (*p) p += {}; return "
-        "p; }}\n"
-        "#endif\n\n",
-        a, tbl_init, asm_body, shift_bits, a, step, a, a, a, a, a * 2, a * 2,
-        a * 3, a * 3, a, a * 4, a, a);
-  } else {
-    out += std::format(
-        "#ifdef __aarch64__\n"
-        "__attribute__((noinline)) static u8 *bf_scan_n{}_slow(u8 *p) {{\n"
-        "    const v16u8 idx = {{{}}};\n"
-        "    for (;;) {{\n"
-        "        if (((uintptr_t)p & 4095u) >= 63u) {{\n"
-        "            u8 *q = p - 63;\n"
-        "            uint64_t mask;\n"
-        "            __asm__(\n"
-        "                {}\n"
-        "                : \"=r\"(mask) : \"r\"(q), \"w\"(idx)\n"
-        "                : \"v0\", \"v1\", \"v2\", \"v3\", \"v4\", "
-        "\"memory\");\n"
-        "            if (mask != 0) return p - "
-        "((size_t)(__builtin_ctzll(mask) >> {}) * {}u);\n"
-        "            p -= {};\n"
-        "        }} else {{\n"
-        "            if (*p == 0) return p;\n"
-        "            p -= {};\n"
-        "        }}\n"
-        "    }}\n"
-        "}}\n"
-        "static inline __attribute__((always_inline)) u8 *bf_scan_n{}(u8 *p) "
-        "{{\n"
-        "    if (!p[0]) return p;\n"
-        "    if (!p[-{}]) return p - {};\n"
-        "    if (!p[-{}]) return p - {};\n"
-        "    if (!p[-{}]) return p - {};\n"
-        "    return bf_scan_n{}_slow(p - {});\n"
-        "}}\n"
-        "#else\n"
-        "static inline u8 *bf_scan_n{}(u8 *p) {{ while (*p) p -= {}; return "
-        "p; }}\n"
-        "#endif\n\n",
-        a, tbl_init, asm_body, shift_bits, a, step, a, a, a, a, a * 2, a * 2,
-        a * 3, a * 3, a, a * 4, a, a);
-  }
+  const std::int64_t step = static_cast<std::int64_t>(unroll) * s;
+  out += std::format("static inline __attribute__((always_inline)) u8* "
+                     "bf_scan_{}{}(u8 *p) {{ for (;;) {{ {}p += {}; }} }}\n",
+                     dir, a, body, step);
 }
 
 void emit_common_header(std::string &out, const bool needs_neon,
@@ -337,15 +255,9 @@ void emit_common_header(std::string &out, const bool needs_neon,
          "#define EOF (-1)\n"
          "typedef uint8_t u8;\n\n";
 
-  const bool need_v16 = needs_neon || needs_clear_neon || !neon_strides.empty();
-  if (need_v16) {
-    out += "#ifdef __aarch64__\n"
-           "typedef uint8_t v16u8 __attribute__((vector_size(16)));\n"
-           "#endif\n\n";
-  }
-
   if (needs_neon || needs_clear_neon) {
     out += "#ifdef __aarch64__\n"
+           "typedef uint8_t v16u8 __attribute__((vector_size(16)));\n"
            "static inline __attribute__((always_inline)) uint64_t "
            "bf_neon_zero_mask(v16u8 v) {\n"
            "    uint64_t mask;\n"
@@ -369,7 +281,8 @@ void emit_common_header(std::string &out, const bool needs_neon,
 
   if (needs_neon) {
     out +=
-        "__attribute__((noinline)) static u8 *bf_scan_right_1_slow(u8 *p) {\n"
+        "__attribute__((noinline, pure)) static u8 *bf_scan_right_1_slow(u8 "
+        "*p) {\n"
         "    uintptr_t mis = (uintptr_t)p & 15u;\n"
         "    u8 *q = p - mis;\n"
         "    v16u8 v;\n"
@@ -403,7 +316,8 @@ void emit_common_header(std::string &out, const bool needs_neon,
         "    if (!p[2]) return p + 2;\n"
         "    return bf_scan_right_1_slow(p + 3);\n"
         "}\n\n"
-        "__attribute__((noinline)) static u8 *bf_scan_left_1_slow(u8 *p) {\n"
+        "__attribute__((noinline, pure)) static u8 *bf_scan_left_1_slow(u8 *p) "
+        "{\n"
         "    uintptr_t mis = (uintptr_t)p & 15u;\n"
         "    u8 *q = p - mis;\n"
         "    v16u8 v;\n"
@@ -516,20 +430,7 @@ void emit_common_header(std::string &out, const bool needs_neon,
   }
 
   for (const int s : unrolled_strides) {
-    const std::int64_t a = std::llabs(static_cast<std::int64_t>(s));
-    std::string body;
-    for (int k = 0; k < unroll; ++k) {
-      const std::int64_t d = static_cast<std::int64_t>(k) * s;
-      if (d == 0) {
-        body += "if (!p[0]) return p; ";
-      } else {
-        body += std::format("if (!p[{}]) return p + {}; ", d, d);
-      }
-    }
-    const std::int64_t step = static_cast<std::int64_t>(unroll) * s;
-    out += std::format("static inline __attribute__((always_inline)) u8* "
-                       "bf_scan_{}{}(u8 *p) {{ for (;;) {{ {}p += {}; }} }}\n",
-                       s > 0 ? "p" : "n", a, body, step);
+    emit_unrolled_stride_helper(out, s, unroll);
   }
   if (!unrolled_strides.empty()) {
     out += '\n';
@@ -754,17 +655,40 @@ generate_c(const ProgramIr &prog, const Config &cfg,
     return regs ? make_reg(off) : std::format("p[{}]", off);
   };
 
-  const auto emit_divmod = [&](const Ir &ins, const bool regs) {
+  const auto emit_bit_add = [&](const std::string &dst, const std::string &src,
+                                const Op op, const std::uint8_t flags,
+                                const int arg) {
+    const int factor = mod256(arg);
+    const std::string expr = (op == Op::ShrAdd)
+                                 ? std::format("({} >> {}u)", src, flags)
+                                 : std::format("({} & {}u)", src, flags);
+    if (factor == 1) {
+      line(std::format("{} += (u8){};", dst, expr));
+    } else if (factor == 255) {
+      line(std::format("{} -= (u8){};", dst, expr));
+    } else {
+      line(std::format("{} += (u8)({}u * {});", dst, factor, expr));
+    }
+  };
+
+  const auto emit_divmod = [&](const Ir &ins, const bool regs,
+                               const std::set<int> *mem_only = nullptr) {
+    const auto ref = [&](const int off) -> std::string {
+      if (regs && (mem_only == nullptr || !mem_only->contains(off))) {
+        return make_reg(off);
+      }
+      return std::format("p[{}]", off);
+    };
     const bool has_r = divmod_has_r(ins.flags);
     const bool has_q = divmod_has_q(ins.flags);
     const bool is_const = divmod_is_const(ins.flags);
     const int k_const = divmod_const_k(ins.arg);
     const int q_step = divmod_q_step(ins.arg);
 
-    const std::string n_ref = cell_ref(ins.off, regs);
-    const std::string c_ref = cell_ref(ins.off2, regs);
-    const std::string r_ref = has_r ? cell_ref(ins.off3, regs) : std::string{};
-    const std::string q_ref = has_q ? cell_ref(ins.off4, regs) : std::string{};
+    const std::string n_ref = ref(ins.off);
+    const std::string c_ref = ref(ins.off2);
+    const std::string r_ref = has_r ? ref(ins.off3) : std::string{};
+    const std::string q_ref = has_q ? ref(ins.off4) : std::string{};
 
     line("{");
     ++depth;
@@ -864,6 +788,8 @@ generate_c(const ProgramIr &prog, const Config &cfg,
         break;
       case Op::MulAdd:
       case Op::MulAddClear:
+      case Op::ShrAdd:
+      case Op::AndAdd:
         cells.insert(b.off);
         cells.insert(b.off2);
         written.insert(b.off2);
@@ -884,14 +810,20 @@ generate_c(const ProgramIr &prog, const Config &cfg,
       return cell_ref(off, regs);
     };
 
-    const std::string cond_rhs =
-        (ir[open].op == Op::IfNonZero) ? std::string{"!= 0"}
-        : (ir[open].op == Op::IfZero)  ? std::string{"== 0"}
-                                       : std::format(">= {}u", ir[open].flags);
+    std::string cond_expr;
+    if (ir[open].op == Op::IfNonZero) {
+      cond_expr = std::format("{} != 0", ref(ir[open].off));
+    } else if (ir[open].op == Op::IfZero) {
+      cond_expr = std::format("{} == 0", ref(ir[open].off));
+    } else if (ir[open].op == Op::IfGe) {
+      cond_expr = std::format("{} >= {}u", ref(ir[open].off), ir[open].flags);
+    } else {
+      cond_expr = std::format("({} & 1u) != 0", ref(ir[open].off));
+    }
 
     line("{");
     ++depth;
-    line(std::format("const int cnd = {} {};", ref(ir[open].off), cond_rhs));
+    line(std::format("const int cnd = {};", cond_expr));
     for (const int off : cells) {
       line(std::format("u8 {} = {};", make_tmp(off), ref(off)));
     }
@@ -903,6 +835,10 @@ generate_c(const ProgramIr &prog, const Config &cfg,
         break;
       case Op::Set:
         line(std::format("{} = {}u;", make_tmp(b.off), mod256(b.arg)));
+        break;
+      case Op::ShrAdd:
+      case Op::AndAdd:
+        emit_bit_add(make_tmp(b.off2), make_tmp(b.off), b.op, b.flags, b.arg);
         break;
       default: {
         const int factor = mod256(b.arg);
@@ -930,7 +866,11 @@ generate_c(const ProgramIr &prog, const Config &cfg,
     return end_idx;
   };
 
-  // Strided record-циклы `while (p[t]) { body; p += s; }`.
+  // Strided record-циклы `while (p[t]) { body; p += s; }` с поддержкой:
+  // - def_written (без мёртвых загрузок перед Set);
+  // - skip_store (устранение мёртвых записей carried-ячеек);
+  // - deferred_carry (перенос `p[base + s] += d` в регистре `c_base`);
+  // - mem_cond_cells (безопасное хранение условных ячеек вне [min_u, max_u]).
   const auto try_strided = [&](const std::size_t open) -> std::size_t {
     if (!cfg.strided) {
       return 0;
@@ -951,23 +891,43 @@ generate_c(const ProgramIr &prog, const Config &cfg,
     std::set<int> reads;
     std::set<int> writes;
     std::set<int> uncond;
+    std::set<int> uncond_writes;
+    std::set<int> def_written;
     std::set<int> cond_cells;
+    std::unordered_map<int, int> add_count;
+    std::set<int> non_add_touched;
+
     reads.insert(cond_off);
     uncond.insert(cond_off);
+    non_add_touched.insert(cond_off);
 
     int nested = 0;
     const auto note = [&](const int off, const bool is_read,
-                          const bool is_write) {
-      if (is_read) {
-        reads.insert(off);
-      }
-      if (is_write) {
-        writes.insert(off);
+                          const bool is_write, const bool is_overwrite,
+                          const bool is_plain_add) {
+      if (is_plain_add) {
+        ++add_count[off];
+      } else {
+        non_add_touched.insert(off);
       }
       if (nested == 0) {
         uncond.insert(off);
       } else {
         cond_cells.insert(off);
+      }
+      if (is_read && !def_written.contains(off)) {
+        reads.insert(off);
+      }
+      if (is_write) {
+        writes.insert(off);
+        if (nested == 0) {
+          uncond_writes.insert(off);
+          if (is_overwrite) {
+            def_written.insert(off);
+          }
+        } else if (!def_written.contains(off)) {
+          reads.insert(off);
+        }
       }
     };
 
@@ -975,35 +935,41 @@ generate_c(const ProgramIr &prog, const Config &cfg,
       const Ir &b = ir[k];
       switch (b.op) {
       case Op::Add:
-        note(b.off, true, true);
+        note(b.off, true, true, false, mod256(b.arg) != 0);
         break;
       case Op::Set:
-        note(b.off, nested > 0, true);
+        note(b.off, false, true, true, false);
         break;
       case Op::MulAdd:
       case Op::MulAddClear:
-        note(b.off, true, b.op == Op::MulAddClear);
-        note(b.off2, true, true);
+        note(b.off, true, b.op == Op::MulAddClear, false, false);
+        note(b.off2, true, true, false, false);
+        break;
+      case Op::ShrAdd:
+      case Op::AndAdd:
+        note(b.off, true, false, false, false);
+        note(b.off2, true, true, false, false);
         break;
       case Op::MulCells:
-        note(b.off, true, false);
-        note(b.off2, true, true);
-        note(b.off3, true, false);
+        note(b.off, true, false, false, false);
+        note(b.off2, true, true, false, false);
+        note(b.off3, true, false, false, false);
         break;
       case Op::DivMod:
-        note(b.off, true, true);
-        note(b.off2, true, true);
+        note(b.off, true, true, false, false);
+        note(b.off2, true, true, false, false);
         if (divmod_has_r(b.flags)) {
-          note(b.off3, true, true);
+          note(b.off3, true, true, false, false);
         }
         if (divmod_has_q(b.flags)) {
-          note(b.off4, true, true);
+          note(b.off4, true, true, false, false);
         }
         break;
       case Op::IfNonZero:
       case Op::IfZero:
       case Op::IfGe:
-        note(b.off, true, false);
+      case Op::IfOdd:
+        note(b.off, true, false, false, false);
         ++nested;
         break;
       case Op::Else:
@@ -1021,15 +987,71 @@ generate_c(const ProgramIr &prog, const Config &cfg,
 
     const int min_u = *uncond.begin();
     const int max_u = *uncond.rbegin();
+
+    // Ищем кандидатов на deferred_carry: hi = base + s встречается ровно в
+    // одном Add (и ни в каких других операциях), base в uncond, base != cond.
+    std::map<int, int> carry_hi_to_base;
+    std::set<int> carry_bases;
+    std::set<int> mem_cond;
+
     for (const int o : cond_cells) {
-      if (o < min_u || o > max_u) {
+      if (o >= min_u && o <= max_u) {
+        continue;
+      }
+      if (uncond.contains(o)) {
+        continue;
+      }
+      const std::int64_t base64 = static_cast<std::int64_t>(o) - s;
+      if (!non_add_touched.contains(o) && add_count[o] == 1 &&
+          base64 >= std::numeric_limits<int>::min() &&
+          base64 <= std::numeric_limits<int>::max()) {
+        const int base = static_cast<int>(base64);
+        const std::int64_t base_prev = static_cast<std::int64_t>(base) - s;
+        const bool base_is_carried_in =
+            base_prev >= std::numeric_limits<int>::min() &&
+            base_prev <= std::numeric_limits<int>::max() &&
+            writes.contains(static_cast<int>(base_prev));
+        if (base != cond_off && o != cond_off && uncond.contains(base) &&
+            !def_written.contains(base) && !base_is_carried_in) {
+          carry_hi_to_base[o] = base;
+          carry_bases.insert(base);
+          continue;
+        }
+      }
+      // Обычная условная ячейка вне [min_u, max_u]: оставляем в памяти p[o],
+      // если она не перекрывается со сдвигом s ни с какими ячейками цикла.
+      const std::int64_t om = static_cast<std::int64_t>(o) - s;
+      const std::int64_t op = static_cast<std::int64_t>(o) + s;
+      const auto touched = [&](const std::int64_t x) -> bool {
+        if (x < std::numeric_limits<int>::min() ||
+            x > std::numeric_limits<int>::max()) {
+          return false;
+        }
+        const int ix = static_cast<int>(x);
+        return reads.contains(ix) || writes.contains(ix);
+      };
+      if (touched(om) || touched(op)) {
         return 0;
       }
+      mem_cond.insert(o);
+    }
+
+    // Удаляем carry_hi и mem_cond из промоученных множеств.
+    for (const auto &[hi, base] : carry_hi_to_base) {
+      reads.erase(hi);
+      writes.erase(hi);
+      reads.insert(base);
+      writes.insert(base);
+    }
+    for (const int o : mem_cond) {
+      reads.erase(o);
+      writes.erase(o);
     }
 
     std::set<int> all = reads;
     all.insert(writes.begin(), writes.end());
-    if (all.size() > static_cast<std::size_t>(cfg.promote)) {
+    if (all.size() + carry_bases.size() >
+        static_cast<std::size_t>(cfg.promote)) {
       return 0;
     }
 
@@ -1037,11 +1059,40 @@ generate_c(const ProgramIr &prog, const Config &cfg,
     for (const int o : writes) {
       const std::int64_t prev = static_cast<std::int64_t>(o) - s;
       if (prev >= std::numeric_limits<int>::min() &&
-          prev <= std::numeric_limits<int>::max() &&
-          reads.contains(static_cast<int>(prev))) {
-        carried.insert(static_cast<int>(prev));
+          prev <= std::numeric_limits<int>::max()) {
+        const int ip = static_cast<int>(prev);
+        if (reads.contains(ip) && !carry_bases.contains(ip)) {
+          carried.insert(ip);
+        }
       }
     }
+
+    // Устранение мёртвой записи p[o] в теле цикла, если на следующей итерации
+    // тот же физический адрес (dst = o - s) безусловно перезаписывается.
+    std::set<int> skip_store;
+    std::map<int, int> exit_store; // dst -> dst (финальная запись после цикла)
+    for (const int o : writes) {
+      if (carry_bases.contains(o)) {
+        continue;
+      }
+      const std::int64_t dst64 = static_cast<std::int64_t>(o) - s;
+      if (dst64 >= std::numeric_limits<int>::min() &&
+          dst64 <= std::numeric_limits<int>::max()) {
+        const int dst = static_cast<int>(dst64);
+        if (dst != o && carried.contains(dst) && uncond_writes.contains(dst) &&
+            !skip_store.contains(dst) && !exit_store.contains(o)) {
+          skip_store.insert(o);
+          exit_store[dst] = dst;
+        }
+      }
+    }
+
+    const auto sref = [&](const int off) -> std::string {
+      if (mem_cond.contains(off)) {
+        return std::format("p[{}]", off);
+      }
+      return make_reg(off);
+    };
 
     line("{");
     ++depth;
@@ -1058,67 +1109,102 @@ generate_c(const ProgramIr &prog, const Config &cfg,
         line(std::format("u8 {} = 0;", make_reg(o)));
       }
     }
+    for (const int b : carry_bases) {
+      line(std::format("u8 {} = 0;", make_carry(b)));
+    }
     line("do {");
     ++depth;
     for (const int o : reads) {
       if (o != cond_off && !carried.contains(o)) {
-        line(std::format("{} = p[{}];", make_reg(o), o));
+        if (carry_bases.contains(o)) {
+          line(std::format("{} = (u8)(p[{}] + {});", make_reg(o), o,
+                           make_carry(o)));
+          line(std::format("{} = 0;", make_carry(o)));
+        } else {
+          line(std::format("{} = p[{}];", make_reg(o), o));
+        }
       }
     }
     for (std::size_t k = open + 1; k < end_idx; ++k) {
       const Ir &b = ir[k];
       switch (b.op) {
       case Op::Add:
-        line(std::format("{} += {}u;", make_reg(b.off), mod256(b.arg)));
+        if (const auto it = carry_hi_to_base.find(b.off);
+            it != carry_hi_to_base.end()) {
+          line(
+              std::format("{} += {}u;", make_carry(it->second), mod256(b.arg)));
+        } else {
+          line(std::format("{} += {}u;", sref(b.off), mod256(b.arg)));
+        }
         break;
       case Op::Set:
-        line(std::format("{} = {}u;", make_reg(b.off), mod256(b.arg)));
+        line(std::format("{} = {}u;", sref(b.off), mod256(b.arg)));
         break;
       case Op::MulCells:
-        line(std::format("{} += (u8)({}u * {} * {});", make_reg(b.off2),
-                         mod256(b.arg), make_reg(b.off), make_reg(b.off3)));
+        line(std::format("{} += (u8)({}u * {} * {});", sref(b.off2),
+                         mod256(b.arg), sref(b.off), sref(b.off3)));
         break;
       case Op::MulAdd:
       case Op::MulAddClear: {
         const int factor = mod256(b.arg);
         if (factor == 1) {
-          line(std::format("{} += {};", make_reg(b.off2), make_reg(b.off)));
+          line(std::format("{} += {};", sref(b.off2), sref(b.off)));
         } else if (factor == 255) {
-          line(std::format("{} -= {};", make_reg(b.off2), make_reg(b.off)));
+          line(std::format("{} -= {};", sref(b.off2), sref(b.off)));
         } else {
-          line(std::format("{} += (u8)({}u * {});", make_reg(b.off2), factor,
-                           make_reg(b.off)));
+          line(std::format("{} += (u8)({}u * {});", sref(b.off2), factor,
+                           sref(b.off)));
         }
         if (b.op == Op::MulAddClear) {
-          line(std::format("{} = 0;", make_reg(b.off)));
+          line(std::format("{} = 0;", sref(b.off)));
         }
         break;
       }
+      case Op::ShrAdd:
+      case Op::AndAdd:
+        emit_bit_add(sref(b.off2), sref(b.off), b.op, b.flags, b.arg);
+        break;
       case Op::DivMod:
-        emit_divmod(b, true);
+        emit_divmod(b, true, &mem_cond);
         break;
       case Op::IfNonZero:
-        if (const std::size_t e = try_branchless(k, true); e != 0) {
-          k = e;
-          break;
+        if (mem_cond.empty() && carry_bases.empty()) {
+          if (const std::size_t e = try_branchless(k, true); e != 0) {
+            k = e;
+            break;
+          }
         }
-        line(std::format("if ({}) {{", make_reg(b.off)));
+        line(std::format("if ({}) {{", sref(b.off)));
         ++depth;
         break;
       case Op::IfZero:
-        if (const std::size_t e = try_branchless(k, true); e != 0) {
-          k = e;
-          break;
+        if (mem_cond.empty() && carry_bases.empty()) {
+          if (const std::size_t e = try_branchless(k, true); e != 0) {
+            k = e;
+            break;
+          }
         }
-        line(std::format("if (!{}) {{", make_reg(b.off)));
+        line(std::format("if (!{}) {{", sref(b.off)));
         ++depth;
         break;
       case Op::IfGe:
-        if (const std::size_t e = try_branchless(k, true); e != 0) {
-          k = e;
-          break;
+        if (mem_cond.empty() && carry_bases.empty()) {
+          if (const std::size_t e = try_branchless(k, true); e != 0) {
+            k = e;
+            break;
+          }
         }
-        line(std::format("if ({} >= {}u) {{", make_reg(b.off), b.flags));
+        line(std::format("if ({} >= {}u) {{", sref(b.off), b.flags));
+        ++depth;
+        break;
+      case Op::IfOdd:
+        if (mem_cond.empty() && carry_bases.empty()) {
+          if (const std::size_t e = try_branchless(k, true); e != 0) {
+            k = e;
+            break;
+          }
+        }
+        line(std::format("if ({} & 1u) {{", sref(b.off)));
         ++depth;
         break;
       case Op::Else:
@@ -1135,7 +1221,9 @@ generate_c(const ProgramIr &prog, const Config &cfg,
       }
     }
     for (const int o : writes) {
-      line(std::format("p[{}] = {};", o, make_reg(o)));
+      if (!skip_store.contains(o)) {
+        line(std::format("p[{}] = {};", o, make_reg(o)));
+      }
     }
     std::vector<int> order(writes.begin(), writes.end());
     if (s < 0) {
@@ -1156,6 +1244,14 @@ generate_c(const ProgramIr &prog, const Config &cfg,
     }
     --depth;
     line(std::format("}} while ({});", make_reg(cond_off)));
+    for (const auto &[dst, _] : exit_store) {
+      (void)_;
+      line(std::format("p[{}] = {};", dst, make_reg(dst)));
+    }
+    for (const int b : carry_bases) {
+      line(
+          std::format("if ({}) p[{}] += {};", make_carry(b), b, make_carry(b)));
+    }
     --depth;
     line("}");
     --depth;
@@ -1206,6 +1302,14 @@ generate_c(const ProgramIr &prog, const Config &cfg,
         break;
       }
       line(std::format("if (p[{}] >= {}u) {{", in.off, in.flags));
+      ++depth;
+      break;
+    case Op::IfOdd:
+      if (const std::size_t e = try_branchless(i, false); e != 0) {
+        i = e;
+        break;
+      }
+      line(std::format("if (p[{}] & 1u) {{", in.off));
       ++depth;
       break;
     case Op::Else:
@@ -1272,6 +1376,11 @@ generate_c(const ProgramIr &prog, const Config &cfg,
           touch(body.off, true, body.op == Op::MulAddClear, false);
           touch(body.off2, true, true, false);
           break;
+        case Op::ShrAdd:
+        case Op::AndAdd:
+          touch(body.off, true, false, false);
+          touch(body.off2, true, true, false);
+          break;
         case Op::MulCells:
           touch(body.off, true, false, false);
           touch(body.off2, true, true, false);
@@ -1298,6 +1407,7 @@ generate_c(const ProgramIr &prog, const Config &cfg,
         case Op::IfNonZero:
         case Op::IfZero:
         case Op::IfGe:
+        case Op::IfOdd:
           touch(body.off, true, false, false);
           ++nested;
           break;
@@ -1386,6 +1496,11 @@ generate_c(const ProgramIr &prog, const Config &cfg,
             }
             break;
           }
+          case Op::ShrAdd:
+          case Op::AndAdd:
+            emit_bit_add(make_reg(body.off2), make_reg(body.off), body.op,
+                         body.flags, body.arg);
+            break;
           case Op::MulCells:
             line(std::format("{} += (u8)({}u * {} * {});", make_reg(body.off2),
                              mod256(body.arg), make_reg(body.off),
@@ -1423,6 +1538,14 @@ generate_c(const ProgramIr &prog, const Config &cfg,
             }
             line(std::format("if ({} >= {}u) {{", make_reg(body.off),
                              body.flags));
+            ++depth;
+            break;
+          case Op::IfOdd:
+            if (const std::size_t e = try_branchless(k, true); e != 0) {
+              k = e;
+              break;
+            }
+            line(std::format("if ({} & 1u) {{", make_reg(body.off)));
             ++depth;
             break;
           case Op::Else:
@@ -1479,6 +1602,11 @@ generate_c(const ProgramIr &prog, const Config &cfg,
       }
       break;
     }
+    case Op::ShrAdd:
+    case Op::AndAdd:
+      emit_bit_add(std::format("p[{}]", in.off2), std::format("p[{}]", in.off),
+                   in.op, in.flags, in.arg);
+      break;
     case Op::MulCells:
       line(std::format("p[{}] += (u8)({}u * p[{}] * p[{}]);", in.off2,
                        mod256(in.arg), in.off, in.off3));

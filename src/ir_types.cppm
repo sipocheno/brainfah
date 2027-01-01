@@ -18,15 +18,18 @@ enum class Op : std::uint8_t {
   IfNonZero,     // if (p[off]) {      (arg = индекс Else или EndIf)
   IfZero,        // if (!p[off]) {     (arg = индекс Else или EndIf)
   IfGe,          // if (p[off] >= flags) { (arg = индекс Else или EndIf)
+  IfOdd,         // if (p[off] & 1) {  (arg = индекс Else или EndIf)
   Else,          // } else {           (arg = индекс EndIf)
-  EndIf,         // }                  (arg = индекс IfNonZero/IfZero/IfGe)
-  MulAdd,        // p[off2] += arg * p[off]
-  MulAddClear,   // p[off2] += arg * p[off]; p[off] = 0
-  MulCells,      // p[off2] += arg * p[off] * p[off3]
-  DivMod,        // целочисленное деление/остаток (см. eval_divmod_u8)
-  Scan,          // while (*p) p += arg
-  ClearScan,     // while (*p) { *p = 0; p += arg; }
-  MoveJnz,       // p += off2; } (условие p[off], arg = индекс JumpIfZero)
+  EndIf,       // }                  (arg = индекс IfNonZero/IfZero/IfGe/IfOdd)
+  MulAdd,      // p[off2] += arg * p[off]
+  MulAddClear, // p[off2] += arg * p[off]; p[off] = 0
+  MulCells,    // p[off2] += arg * p[off] * p[off3]
+  ShrAdd,      // p[off2] += arg * (p[off] >> flags)
+  AndAdd,      // p[off2] += arg * (p[off] & flags)
+  DivMod,      // целочисленное деление/остаток (см. eval_divmod_u8)
+  Scan,        // while (*p) p += arg
+  ClearScan,   // while (*p) { *p = 0; p += arg; }
+  MoveJnz,     // p += off2; } (условие p[off], arg = индекс JumpIfZero)
   Halt
 };
 
@@ -61,7 +64,8 @@ struct DivModResult {
 [[nodiscard]] constexpr int mod256(const int x) noexcept { return x & 0xFF; }
 
 [[nodiscard]] constexpr bool is_if_op(const Op op) noexcept {
-  return op == Op::IfNonZero || op == Op::IfZero || op == Op::IfGe;
+  return op == Op::IfNonZero || op == Op::IfZero || op == Op::IfGe ||
+         op == Op::IfOdd;
 }
 
 [[nodiscard]] constexpr bool is_branch_op(const Op op) noexcept {
@@ -201,6 +205,7 @@ void relink_branches(std::vector<Ir> &code) {
     case Op::IfNonZero:
     case Op::IfZero:
     case Op::IfGe:
+    case Op::IfOdd:
       st.push_back({.open = i, .else_idx = kNoIdx});
       break;
     case Op::Else:
@@ -259,10 +264,13 @@ void relink_branches(std::vector<Ir> &code) {
   case Op::IfNonZero:
   case Op::IfZero:
   case Op::IfGe:
+  case Op::IfOdd:
   case Op::MoveJnz:
     return ins.off == target;
   case Op::MulAdd:
   case Op::MulAddClear:
+  case Op::ShrAdd:
+  case Op::AndAdd:
     return ins.off == target || ins.off2 == target;
   case Op::MulCells:
     return ins.off == target || ins.off2 == target || ins.off3 == target;
@@ -284,6 +292,8 @@ void relink_branches(std::vector<Ir> &code) {
     return ins.off == target;
   case Op::MulAdd:
   case Op::MulCells:
+  case Op::ShrAdd:
+  case Op::AndAdd:
     return ins.off2 == target;
   case Op::MulAddClear:
     return ins.off == target || ins.off2 == target;
@@ -318,6 +328,8 @@ void collect_written(const std::vector<Ir> &code, const std::size_t from,
       break;
     case Op::MulAdd:
     case Op::MulCells:
+    case Op::ShrAdd:
+    case Op::AndAdd:
       written.push_back(ins.off2);
       break;
     case Op::MulAddClear:

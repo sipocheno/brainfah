@@ -1,4 +1,5 @@
 export module bf.ir:passes;
+
 import std;
 import :types;
 
@@ -11,6 +12,177 @@ using namespace bf::detail;
   return a.op == b.op && a.flags == b.flags && a.arg == b.arg &&
          a.off == b.off && a.off2 == b.off2 && a.off3 == b.off3 &&
          a.off4 == b.off4;
+}
+
+[[nodiscard]] constexpr bool is_pure_arith(const Op op) noexcept {
+  return op == Op::Add || op == Op::Set || op == Op::MulAdd ||
+         op == Op::MulAddClear || op == Op::MulCells || op == Op::ShrAdd ||
+         op == Op::AndAdd;
+}
+
+// Символьное упрощение линейного блока (Add / Set / MulAdd / MulAddClear).
+// Устраняет промежуточные буферы и тождественные копирования без временных
+// ячеек (топологическая сортировка зависимостей).
+[[nodiscard]] bool simplify_linear_block(const std::vector<Ir> &body,
+                                         std::vector<Ir> &simplified) {
+  if (body.size() < 2 || body.size() > 128) {
+    return false;
+  }
+
+  struct LinExpr {
+    std::map<int, int> coef;
+    int c{0};
+  };
+
+  std::map<int, LinExpr> env;
+  const auto get = [&env](const int cell) -> LinExpr & {
+    auto [it, inserted] = env.try_emplace(cell);
+    if (inserted) {
+      it->second.coef[cell] = 1;
+    }
+    return it->second;
+  };
+
+  for (const Ir &ins : body) {
+    switch (ins.op) {
+    case Op::Add: {
+      LinExpr &e = get(ins.off);
+      e.c = mod256(e.c + ins.arg);
+      break;
+    }
+    case Op::Set:
+      env[ins.off] = LinExpr{.coef = {}, .c = mod256(ins.arg)};
+      break;
+    case Op::MulAdd:
+    case Op::MulAddClear: {
+      const LinExpr src = get(ins.off);
+      LinExpr &dst = get(ins.off2);
+      const int k = mod256(ins.arg);
+      if (k != 0) {
+        for (const auto &[var, a] : src.coef) {
+          const int nv = mod256(dst.coef[var] + k * a);
+          if (nv == 0) {
+            dst.coef.erase(var);
+          } else {
+            dst.coef[var] = nv;
+          }
+        }
+        dst.c = mod256(dst.c + k * src.c);
+      }
+      if (ins.op == Op::MulAddClear) {
+        env[ins.off] = LinExpr{.coef = {}, .c = 0};
+      }
+      break;
+    }
+    default:
+      return false;
+    }
+  }
+
+  std::vector<int> modified;
+  std::unordered_set<int> mod_set;
+  for (const auto &[cell, e] : env) {
+    if (e.c == 0 && e.coef.size() == 1 && e.coef.begin()->first == cell &&
+        e.coef.begin()->second == 1) {
+      continue;
+    }
+    const auto self_it = e.coef.find(cell);
+    const int self_c = (self_it == e.coef.end()) ? 0 : self_it->second;
+    if (self_c != 0 && self_c != 1) {
+      return false;
+    }
+    modified.push_back(cell);
+    mod_set.insert(cell);
+  }
+
+  if (modified.empty()) {
+    simplified.clear();
+    return true;
+  }
+
+  // Топологическая сортировка: если x читает y (y != x, y в modified),
+  // то x должен быть записан ДО y.
+  std::unordered_map<int, std::vector<int>> adj;
+  std::unordered_map<int, int> indeg;
+  for (const int x : modified) {
+    indeg[x] = 0;
+  }
+  for (const int x : modified) {
+    for (const auto &[y, a] : env.at(x).coef) {
+      (void)a;
+      if (y != x && mod_set.contains(y)) {
+        adj[x].push_back(y);
+        ++indeg[y];
+      }
+    }
+  }
+
+  std::vector<int> ready;
+  for (const int x : modified) {
+    if (indeg[x] == 0) {
+      ready.push_back(x);
+    }
+  }
+  std::vector<int> order;
+  order.reserve(modified.size());
+  while (!ready.empty()) {
+    const int u = ready.back();
+    ready.pop_back();
+    order.push_back(u);
+    if (const auto it = adj.find(u); it != adj.end()) {
+      for (const int v : it->second) {
+        if (--indeg[v] == 0) {
+          ready.push_back(v);
+        }
+      }
+    }
+  }
+  if (order.size() != modified.size()) {
+    return false;
+  }
+
+  std::vector<Ir> out;
+  out.reserve(body.size());
+  for (const int x : order) {
+    const LinExpr &e = env.at(x);
+    const bool has_self = e.coef.contains(x);
+    if (!has_self) {
+      out.push_back({.op = Op::Set, .arg = e.c, .off = x});
+    } else if (e.c != 0) {
+      out.push_back({.op = Op::Add, .arg = e.c, .off = x});
+    }
+    for (const auto &[y, k] : e.coef) {
+      if (y != x) {
+        out.push_back({.op = Op::MulAdd, .arg = k, .off = y, .off2 = x});
+      }
+    }
+  }
+
+  // Свёртка пар `MulAdd(y -> dst)` ... `Set(y, 0)` в `MulAddClear`.
+  for (std::size_t idx = 0; idx < out.size(); ++idx) {
+    if (out[idx].op != Op::Set || out[idx].arg != 0) {
+      continue;
+    }
+    const int y = out[idx].off;
+    for (std::size_t prev = idx; prev-- > 0;) {
+      if (out[prev].op == Op::MulAdd && out[prev].off == y &&
+          out[prev].off2 != y) {
+        out[prev].op = Op::MulAddClear;
+        out.erase(out.begin() + static_cast<std::ptrdiff_t>(idx));
+        --idx;
+        break;
+      }
+      if (ins_touches_cell(out[prev], y)) {
+        break;
+      }
+    }
+  }
+
+  if (out.size() >= body.size()) {
+    return false;
+  }
+  simplified = std::move(out);
+  return true;
 }
 
 // Проход 1: пропагация констант и известных нулей (O(N)).
@@ -146,6 +318,36 @@ using namespace bf::detail;
       if (ins.op == Op::MulAddClear && ins.off != ins.off2) {
         set_known(ins.off, 0);
       }
+      break;
+    }
+    case Op::ShrAdd:
+    case Op::AndAdd: {
+      const int factor = mod256(ins.arg);
+      const int sv = lookup(ins.off);
+      if (factor == 0 || (ins.op == Op::AndAdd && ins.flags == 0U)) {
+        changed = true;
+        break;
+      }
+      if (sv >= 0) {
+        const int part = (ins.op == Op::ShrAdd)
+                             ? ((sv >> ins.flags) & 0xFF)
+                             : (sv & static_cast<int>(ins.flags));
+        const int prod = mod256(part * factor);
+        if (prod != 0) {
+          if (const int dv = lookup(ins.off2); dv >= 0) {
+            const int nv = mod256(dv + prod);
+            out.push_back({.op = Op::Set, .arg = nv, .off = ins.off2});
+            set_known(ins.off2, nv);
+          } else {
+            out.push_back({.op = Op::Add, .arg = prod, .off = ins.off2});
+            invalidate(ins.off2);
+          }
+        }
+        changed = true;
+        break;
+      }
+      out.push_back(ins);
+      invalidate(ins.off2);
       break;
     }
     case Op::MulCells: {
@@ -315,7 +517,8 @@ using namespace bf::detail;
     }
     case Op::IfNonZero:
     case Op::IfZero:
-    case Op::IfGe: {
+    case Op::IfGe:
+    case Op::IfOdd: {
       const auto mid = static_cast<std::size_t>(ins.arg);
       const bool has_else = code[mid].op == Op::Else;
       const std::size_t end_idx =
@@ -330,8 +533,10 @@ using namespace bf::detail;
             take_then = (kv != 0);
           } else if (ins.op == Op::IfZero) {
             take_then = (kv == 0);
-          } else {
+          } else if (ins.op == Op::IfGe) {
             take_then = (kv >= static_cast<int>(ins.flags));
+          } else {
+            take_then = ((kv & 1) != 0);
           }
         }
         changed = true;
@@ -458,7 +663,6 @@ using namespace bf::detail;
       continue;
     }
 
-    // Ищем предшествующий Set(f, c != 0) в хвосте out.
     std::size_t set_out_idx = kNoIdx;
     int c_val = 0;
     const std::size_t min_scan = (out.size() > 16) ? (out.size() - 16) : 0;
@@ -471,9 +675,7 @@ using namespace bf::detail;
         }
         break;
       }
-      if (prev.op != Op::Add && prev.op != Op::Set && prev.op != Op::MulAdd &&
-          prev.op != Op::MulAddClear && prev.op != Op::MulCells &&
-          prev.op != Op::Out) {
+      if (!is_pure_arith(prev.op) && prev.op != Op::Out) {
         break;
       }
       if (ins_touches_cell(prev, f)) {
@@ -590,7 +792,7 @@ using namespace bf::detail;
     out[set_out_idx] = Ir{.op = Op::Set, .arg = 0, .off = f};
 
     if (a_body.empty() && b_body.empty()) {
-      // Оба тела пусты (только работа с флагом).
+      // Оба тела пусты.
     } else if (a_body.empty()) {
       out.push_back({.op = Op::IfZero, .off = x});
       out.insert(out.end(), b_body.begin(), b_body.end());
@@ -619,9 +821,11 @@ using namespace bf::detail;
   return changed;
 }
 
-// Проход 3: свёртка вложенных лестниц декрементов вида
-// if (x) { x--; y += d; if (x) { x--; y += d; ... if (x) { leaf } } }
-// в одно сравнение IfGe(x, K) с выносом общего хвоста (O(N)).
+// Проход 3: свёртка вложенных лестниц декрементов/инкрементов:
+//  - период 1 со сдвигом -1 (IfGe(x, K)) с выносом общего хвоста (включая
+//    перестановку мимо непересекающихся чистых операций);
+//  - период 1 со сдвигом +1 (переполнение до 0, IfGe(x, 256 - levels));
+//  - период 2 со сдвигом -1 (чередующиеся step_a / step_b -> ShrAdd + AndAdd).
 [[nodiscard]] bool fold_decrement_ladders(std::vector<Ir> &code) {
   std::vector<Ir> out;
   out.reserve(code.size());
@@ -641,10 +845,10 @@ using namespace bf::detail;
     const int x = code[i].off;
     std::size_t cur_open = i;
     std::size_t cur_end = end_i;
-    std::map<int, int> step_deltas;
-    int levels = 0;
+    std::vector<std::map<int, int>> all_steps;
+    int x_step = 0; // 255 (-1) или 1 (+1)
 
-    while (levels < 254) {
+    while (all_steps.size() < 254) {
       std::size_t p = cur_open + 1;
       std::map<int, int> cur_deltas;
       while (p < cur_end && code[p].op == Op::Add) {
@@ -666,46 +870,86 @@ using namespace bf::detail;
         break;
       }
       const auto it_x = cur_deltas.find(x);
-      if (it_x == cur_deltas.end() || it_x->second != 255) {
+      if (it_x == cur_deltas.end() ||
+          (it_x->second != 255 && it_x->second != 1)) {
         break;
       }
-      if (levels == 0) {
-        step_deltas = std::move(cur_deltas);
-      } else if (cur_deltas != step_deltas) {
+      if (all_steps.empty()) {
+        x_step = it_x->second;
+      } else if (it_x->second != x_step) {
         break;
       }
-      ++levels;
+
+      // Проверяем период 1 или период 2 (период 2 поддерживаем при
+      // x_step==255).
+      const std::size_t idx = all_steps.size();
+      if (idx >= 2) {
+        if (x_step == 1) {
+          if (cur_deltas != all_steps[0]) {
+            break;
+          }
+        } else {
+          if (cur_deltas != all_steps[idx % 2]) {
+            break;
+          }
+        }
+      } else if (idx == 1 && x_step == 1 && cur_deltas != all_steps[0]) {
+        break;
+      }
+
+      all_steps.push_back(std::move(cur_deltas));
       cur_open = p;
       cur_end = inner_end;
     }
 
+    const int levels = static_cast<int>(all_steps.size());
     if (levels < 2) {
       out.push_back(code[i]);
       continue;
     }
 
-    const int k_thresh = levels + 1; // 3..255
+    const bool is_period2 = (x_step == 255 && all_steps[0] != all_steps[1]);
+    if (is_period2 && levels < 3) {
+      out.push_back(code[i]);
+      continue;
+    }
 
-    // Ветка 1 <= x < K: ровно x раз применить step_deltas и обнулить x.
-    std::vector<Ir> else_body;
-    for (const auto &[cell, delta] : step_deltas) {
-      if (cell != x && delta != 0) {
-        else_body.push_back(
-            {.op = Op::MulAdd, .arg = delta, .off = x, .off2 = cell});
+    // Проверка безопасности guard-страниц для периода 2: все ячейки step_b
+    // должны лежать в [min(step_a), max(step_a)], уже разыменованном при x==1.
+    if (is_period2) {
+      const int min_a = all_steps[0].begin()->first;
+      const int max_a = all_steps[0].rbegin()->first;
+      bool guard_ok = true;
+      for (const auto &[cell, d] : all_steps[1]) {
+        (void)d;
+        if (cell < min_a || cell > max_a) {
+          guard_ok = false;
+          break;
+        }
+      }
+      if (!guard_ok) {
+        out.push_back(code[i]);
+        continue;
       }
     }
-    if (!else_body.empty()) {
-      else_body.back().op = Op::MulAddClear;
+
+    // Суммарные дельты перед входом в лист + ведущие Add-операции листа.
+    std::map<int, int> lead_deltas;
+    if (!is_period2) {
+      for (const auto &[cell, delta] : all_steps[0]) {
+        lead_deltas[cell] = mod256(levels * delta);
+      }
     } else {
-      else_body.push_back({.op = Op::Set, .arg = 0, .off = x});
+      const int n_a = (levels + 1) / 2;
+      const int n_b = levels / 2;
+      for (const auto &[cell, delta] : all_steps[0]) {
+        lead_deltas[cell] = mod256(lead_deltas[cell] + n_a * delta);
+      }
+      for (const auto &[cell, delta] : all_steps[1]) {
+        lead_deltas[cell] = mod256(lead_deltas[cell] + n_b * delta);
+      }
     }
 
-    // Ветка x >= K: (levels) раз применить step_deltas, объединив с начальными
-    // Add-операциями листа, затем выполнить хвост листа.
-    std::map<int, int> lead_deltas;
-    for (const auto &[cell, delta] : step_deltas) {
-      lead_deltas[cell] = mod256(levels * delta);
-    }
     std::size_t leaf_rest = cur_open + 1;
     while (leaf_rest < cur_end && code[leaf_rest].op == Op::Add) {
       lead_deltas[code[leaf_rest].off] =
@@ -713,11 +957,11 @@ using namespace bf::detail;
       ++leaf_rest;
     }
 
-    std::vector<Ir> then_body;
-    then_body.reserve(lead_deltas.size() + (cur_end - leaf_rest));
+    std::vector<Ir> leaf_body;
+    leaf_body.reserve(lead_deltas.size() + (cur_end - leaf_rest));
     for (const auto &[cell, delta] : lead_deltas) {
       if (delta != 0) {
-        then_body.push_back({.op = Op::Add, .arg = delta, .off = cell});
+        leaf_body.push_back({.op = Op::Add, .arg = delta, .off = cell});
       }
     }
     bool leaf_moves = false;
@@ -725,34 +969,163 @@ using namespace bf::detail;
       if (ins_moves_p(code[k].op)) {
         leaf_moves = true;
       }
-      then_body.push_back(code[k]);
+      leaf_body.push_back(code[k]);
     }
 
-    // Проверяем, является ли else_body точным суффиксом then_body (вынос
-    // общего хвоста убирает Else и оставляет одно ветвление IfGe).
-    bool can_hoist = then_body.size() >= else_body.size();
-    if (can_hoist) {
-      const std::size_t base_off = then_body.size() - else_body.size();
-      for (std::size_t k = 0; k < else_body.size(); ++k) {
-        if (!ir_equal(then_body[base_off + k], else_body[k])) {
-          can_hoist = false;
+    // Случай инкрементной лестницы (x_step == +1):
+    // При x >= 256 - levels выполняется (256 - x) шагов -> MulAdd(-delta) +
+    // Set(x, 0); при 1 <= x < 256 - levels выполняется leaf_body.
+    if (x_step == 1) {
+      const int k_thresh = 256 - levels; // 2..254
+      std::vector<Ir> stop_body;
+      for (const auto &[cell, delta] : all_steps[0]) {
+        if (cell != x && delta != 0) {
+          stop_body.push_back({.op = Op::MulAdd,
+                               .arg = mod256(-delta),
+                               .off = x,
+                               .off2 = cell});
+        }
+      }
+      if (!stop_body.empty()) {
+        stop_body.back().op = Op::MulAddClear;
+      } else {
+        stop_body.push_back({.op = Op::Set, .arg = 0, .off = x});
+      }
+
+      const std::uint8_t outer_post_zero =
+          (!leaf_moves && (code[cur_end].flags & kEndIfPostZero) != 0)
+              ? kEndIfPostZero
+              : 0U;
+      out.push_back({.op = Op::IfNonZero, .off = x});
+      out.push_back({.op = Op::IfGe,
+                     .flags = static_cast<std::uint8_t>(k_thresh),
+                     .off = x});
+      out.insert(out.end(), stop_body.begin(), stop_body.end());
+      out.push_back({.op = Op::Else});
+      out.insert(out.end(), leaf_body.begin(), leaf_body.end());
+      out.push_back({.op = Op::EndIf, .flags = 0, .off = x});
+      out.push_back({.op = Op::EndIf, .flags = outer_post_zero, .off = x});
+
+      i = end_i;
+      changed = true;
+      continue;
+    }
+
+    // Декрементная лестница (x_step == 255), период 1 или период 2.
+    const int k_thresh = levels + 1; // 3..255
+    std::vector<Ir> short_body;
+    if (!is_period2) {
+      for (const auto &[cell, delta] : all_steps[0]) {
+        if (cell != x && delta != 0) {
+          short_body.push_back(
+              {.op = Op::MulAdd, .arg = delta, .off = x, .off2 = cell});
+        }
+      }
+      if (!short_body.empty()) {
+        short_body.back().op = Op::MulAddClear;
+      } else {
+        short_body.push_back({.op = Op::Set, .arg = 0, .off = x});
+      }
+    } else {
+      std::map<int, int> pair_deltas;
+      for (const auto &[cell, delta] : all_steps[0]) {
+        if (cell != x) {
+          pair_deltas[cell] = mod256(pair_deltas[cell] + delta);
+        }
+      }
+      for (const auto &[cell, delta] : all_steps[1]) {
+        if (cell != x) {
+          pair_deltas[cell] = mod256(pair_deltas[cell] + delta);
+        }
+      }
+      for (const auto &[cell, delta] : pair_deltas) {
+        if (delta != 0) {
+          short_body.push_back({.op = Op::ShrAdd,
+                                .flags = 1U,
+                                .arg = delta,
+                                .off = x,
+                                .off2 = cell});
+        }
+      }
+      for (const auto &[cell, delta] : all_steps[0]) {
+        if (cell != x && delta != 0) {
+          short_body.push_back({.op = Op::AndAdd,
+                                .flags = 1U,
+                                .arg = delta,
+                                .off = x,
+                                .off2 = cell});
+        }
+      }
+      short_body.push_back({.op = Op::Set, .arg = 0, .off = x});
+    }
+
+    // Проверяем вынос общего хвоста short_body из leaf_body (допускается
+    // наличие независимых чистых операций после short_body, например
+    // `p[17] += 255u` после `p[8] += p[7]; p[7] = 0`).
+    std::size_t match_pos = kNoIdx;
+    if (!is_period2 && leaf_body.size() >= short_body.size()) {
+      std::unordered_set<int> short_cells;
+      for (const Ir &si : short_body) {
+        short_cells.insert(si.off);
+        if (si.op == Op::MulAdd || si.op == Op::MulAddClear) {
+          short_cells.insert(si.off2);
+        }
+      }
+      for (std::size_t pos = leaf_body.size() - short_body.size() + 1;
+           pos-- > 0;) {
+        bool eq = true;
+        for (std::size_t k = 0; k < short_body.size(); ++k) {
+          if (!ir_equal(leaf_body[pos + k], short_body[k])) {
+            eq = false;
+            break;
+          }
+        }
+        if (!eq) {
+          continue;
+        }
+        bool tail_disjoint = true;
+        for (std::size_t k = pos + short_body.size(); k < leaf_body.size();
+             ++k) {
+          if (!is_pure_arith(leaf_body[k].op)) {
+            tail_disjoint = false;
+            break;
+          }
+          for (const int sc : short_cells) {
+            if (ins_touches_cell(leaf_body[k], sc)) {
+              tail_disjoint = false;
+              break;
+            }
+          }
+          if (!tail_disjoint) {
+            break;
+          }
+        }
+        if (tail_disjoint) {
+          match_pos = pos;
           break;
         }
       }
     }
 
     out.push_back({.op = Op::IfNonZero, .off = x});
-    if (can_hoist) {
-      const std::size_t prefix_len = then_body.size() - else_body.size();
-      if (prefix_len > 0) {
+    if (match_pos != kNoIdx) {
+      std::vector<Ir> ge_only;
+      ge_only.reserve(leaf_body.size() - short_body.size());
+      for (std::size_t k = 0; k < match_pos; ++k) {
+        ge_only.push_back(leaf_body[k]);
+      }
+      for (std::size_t k = match_pos + short_body.size(); k < leaf_body.size();
+           ++k) {
+        ge_only.push_back(leaf_body[k]);
+      }
+      if (!ge_only.empty()) {
         out.push_back({.op = Op::IfGe,
                        .flags = static_cast<std::uint8_t>(k_thresh),
                        .off = x});
-        out.insert(out.end(), then_body.begin(),
-                   then_body.begin() + static_cast<std::ptrdiff_t>(prefix_len));
+        out.insert(out.end(), ge_only.begin(), ge_only.end());
         out.push_back({.op = Op::EndIf, .flags = 0, .off = x});
       }
-      out.insert(out.end(), else_body.begin(), else_body.end());
+      out.insert(out.end(), short_body.begin(), short_body.end());
       out.push_back({.op = Op::EndIf, .flags = kEndIfPostZero, .off = x});
     } else {
       const std::uint8_t outer_post_zero =
@@ -762,9 +1135,9 @@ using namespace bf::detail;
       out.push_back({.op = Op::IfGe,
                      .flags = static_cast<std::uint8_t>(k_thresh),
                      .off = x});
-      out.insert(out.end(), then_body.begin(), then_body.end());
+      out.insert(out.end(), leaf_body.begin(), leaf_body.end());
       out.push_back({.op = Op::Else});
-      out.insert(out.end(), else_body.begin(), else_body.end());
+      out.insert(out.end(), short_body.begin(), short_body.end());
       out.push_back({.op = Op::EndIf, .flags = 0, .off = x});
       out.push_back({.op = Op::EndIf, .flags = outer_post_zero, .off = x});
     }
@@ -1010,7 +1383,6 @@ using namespace bf::detail;
 [[nodiscard]] bool dead_store_elim(std::vector<Ir> &code) {
   bool changed = false;
 
-  // Упрощение пустых веток If/Else одним проходом.
   {
     std::vector<std::uint8_t> keep_else(code.size(), 1U);
     bool branch_changed = false;
@@ -1023,7 +1395,8 @@ using namespace bf::detail;
         continue;
       }
       const auto end_idx = static_cast<std::size_t>(code[mid].arg);
-      if (mid == i + 1 && code[i].op != Op::IfGe) {
+      if (mid == i + 1 &&
+          (code[i].op == Op::IfNonZero || code[i].op == Op::IfZero)) {
         code[i].op = (code[i].op == Op::IfNonZero) ? Op::IfZero : Op::IfNonZero;
         code[end_idx].flags = 0;
         keep_else[mid] = 0U;
@@ -1075,6 +1448,8 @@ using namespace bf::detail;
       dead.erase(ins.off);
       break;
     case Op::MulAdd:
+    case Op::ShrAdd:
+    case Op::AndAdd:
       if (dead.contains(ins.off2)) {
         keep[i] = 0U;
         store_changed = true;
@@ -1135,6 +1510,89 @@ using namespace bf::detail;
   return changed;
 }
 
+// Проверяет, что цикл code[open..close] — чистый элементно-локальный
+// strided-цикл `while (p[0]) { body; p += s; }` без записи в p[0], I/O и
+// внутренних циклов. Записывает диапазон обращений [min_off, max_off].
+[[nodiscard]] bool inspect_local_strided(const std::vector<Ir> &code,
+                                         const std::size_t open, int &stride,
+                                         int &min_off, int &max_off) noexcept {
+  if (open >= code.size() || code[open].op != Op::JumpIfZero ||
+      code[open].off != 0) {
+    return false;
+  }
+  const auto close = static_cast<std::size_t>(code[open].arg);
+  if (close >= code.size() || code[close].op != Op::MoveJnz ||
+      code[close].off != 0 || code[close].off2 == 0) {
+    return false;
+  }
+  const int s = code[close].off2;
+  const std::int64_t abs_s = std::llabs(static_cast<std::int64_t>(s));
+  if (abs_s < 2 || abs_s > 4096) {
+    return false;
+  }
+
+  int lo = 0;
+  int hi = 0;
+  const auto note = [&](const int off) noexcept {
+    lo = std::min(lo, off);
+    hi = std::max(hi, off);
+  };
+
+  for (std::size_t k = open + 1; k < close; ++k) {
+    const Ir &ins = code[k];
+    if (ins_writes_cell(ins, 0)) {
+      return false;
+    }
+    switch (ins.op) {
+    case Op::Add:
+    case Op::Set:
+      note(ins.off);
+      break;
+    case Op::MulAdd:
+    case Op::MulAddClear:
+    case Op::ShrAdd:
+    case Op::AndAdd:
+      note(ins.off);
+      note(ins.off2);
+      break;
+    case Op::MulCells:
+      note(ins.off);
+      note(ins.off2);
+      note(ins.off3);
+      break;
+    case Op::DivMod:
+      note(ins.off);
+      note(ins.off2);
+      if (divmod_has_r(ins.flags)) {
+        note(ins.off3);
+      }
+      if (divmod_has_q(ins.flags)) {
+        note(ins.off4);
+      }
+      break;
+    case Op::IfNonZero:
+    case Op::IfZero:
+    case Op::IfGe:
+    case Op::IfOdd:
+      note(ins.off);
+      break;
+    case Op::Else:
+    case Op::EndIf:
+      break;
+    default:
+      return false;
+    }
+  }
+
+  if (static_cast<std::int64_t>(hi) - static_cast<std::int64_t>(lo) >= abs_s) {
+    return false;
+  }
+  stride = s;
+  min_off = lo;
+  max_off = hi;
+  return true;
+}
+
 } // namespace
 
 namespace bf::detail {
@@ -1152,6 +1610,125 @@ void optimize_ir_passes(std::vector<Ir> &code, const bool at_program_start) {
       break;
     }
   }
+}
+
+// Слияние пинг-понг цепочек элементно-локальных strided-циклов:
+//   L0(+s); Move(-s); L1(-s); [Move(+s); L2(+s); ...]
+// Запускается однократно после pre_evaluate, чтобы не дублировать холодные
+// Else-ветки повторно.
+[[nodiscard]] bool fuse_strided_loops(std::vector<Ir> &code) {
+  std::vector<Ir> out;
+  out.reserve(code.size());
+  bool changed = false;
+
+  for (std::size_t i = 0; i < code.size(); ++i) {
+    int s0 = 0;
+    int lo = 0;
+    int hi = 0;
+    if (!inspect_local_strided(code, i, s0, lo, hi)) {
+      out.push_back(code[i]);
+      continue;
+    }
+
+    const std::int64_t abs_s = std::llabs(static_cast<std::int64_t>(s0));
+
+    struct Link {
+      std::size_t open{};
+      std::size_t close{};
+    };
+    std::vector<Link> chain;
+    chain.push_back(
+        {.open = i, .close = static_cast<std::size_t>(code[i].arg)});
+
+    int cur_s = s0;
+    int chain_lo = lo;
+    int chain_hi = hi;
+
+    for (;;) {
+      const std::size_t after = chain.back().close + 1;
+      if (after + 1 >= code.size() || code[after].op != Op::Move ||
+          code[after].arg != -cur_s) {
+        break;
+      }
+      int next_s = 0;
+      int nlo = 0;
+      int nhi = 0;
+      if (!inspect_local_strided(code, after + 1, next_s, nlo, nhi) ||
+          next_s != -cur_s) {
+        break;
+      }
+      const int cand_lo = std::min(chain_lo, nlo);
+      const int cand_hi = std::max(chain_hi, nhi);
+      if (static_cast<std::int64_t>(cand_hi) -
+              static_cast<std::int64_t>(cand_lo) >=
+          abs_s) {
+        break;
+      }
+      chain_lo = cand_lo;
+      chain_hi = cand_hi;
+      cur_s = next_s;
+      chain.push_back({.open = after + 1,
+                       .close = static_cast<std::size_t>(code[after + 1].arg)});
+    }
+
+    if (chain.size() < 2) {
+      out.push_back(code[i]);
+      continue;
+    }
+
+    const std::size_t chain_end = chain.back().close;
+    const bool even_count = (chain.size() % 2 == 0);
+
+    std::vector<Ir> merged_body;
+    for (const Link &lk : chain) {
+      merged_body.insert(merged_body.end(),
+                         code.begin() +
+                             static_cast<std::ptrdiff_t>(lk.open + 1),
+                         code.begin() + static_cast<std::ptrdiff_t>(lk.close));
+    }
+
+    std::vector<Ir> simplified;
+    if (simplify_linear_block(merged_body, simplified)) {
+      merged_body = std::move(simplified);
+    }
+
+    // Быстрый путь (p[0] != 0 && p[-s0] == 0): один слитый проход +s0
+    // (для чётной цепочки — с возвратом Scan(-s0) в p0 - s0).
+    out.push_back({.op = Op::IfNonZero, .off = 0});
+    out.push_back({.op = Op::IfZero, .off = -s0});
+    if (!merged_body.empty()) {
+      out.push_back({.op = Op::JumpIfZero, .off = 0});
+      out.insert(out.end(), merged_body.begin(), merged_body.end());
+      out.push_back({.op = Op::MoveJnz, .off = 0, .off2 = s0});
+    } else {
+      out.push_back({.op = Op::Scan, .arg = s0});
+    }
+    if (even_count) {
+      out.push_back({.op = Op::Move, .arg = -s0});
+      out.push_back({.op = Op::Scan, .arg = -s0});
+    }
+    out.push_back({.op = Op::Else});
+    // Медленный путь при p[0] != 0 && p[-s0] != 0: исходная цепочка.
+    out.insert(out.end(), code.begin() + static_cast<std::ptrdiff_t>(i),
+               code.begin() + static_cast<std::ptrdiff_t>(chain_end + 1));
+    out.push_back({.op = Op::EndIf, .flags = 0, .off = -s0});
+    out.push_back({.op = Op::Else});
+    // Медленный путь при p[0] == 0: L0 пропускается, выполняется хвост с
+    // Move(-s0).
+    out.insert(out.end(),
+               code.begin() + static_cast<std::ptrdiff_t>(chain[0].close + 1),
+               code.begin() + static_cast<std::ptrdiff_t>(chain_end + 1));
+    out.push_back({.op = Op::EndIf, .flags = 0, .off = 0});
+
+    i = chain_end;
+    changed = true;
+  }
+
+  if (changed) {
+    code = std::move(out);
+    relink_branches(code);
+  }
+  return changed;
 }
 
 } // namespace bf::detail

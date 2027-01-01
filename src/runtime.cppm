@@ -264,13 +264,14 @@ void interp_entry(unsigned char *base, void *raw_state) {
 #endif
 
   static const void *const labels[] = {
-      &&L_Add,       &&L_Set,    &&L_Move,        &&L_Probe,
-      &&L_Out,       &&L_In,     &&L_JumpIfZero,  &&L_JumpIfNotZero,
-      &&L_IfNonZero, &&L_IfZero, &&L_IfGe,        &&L_Else,
-      &&L_EndIf,     &&L_MulAdd, &&L_MulAddClear, &&L_MulCells,
-      &&L_DivMod,    &&L_Scan,   &&L_ClearScan,   &&L_MoveJnz,
-      &&L_Halt,
+      &&L_Add,       &&L_Set,       &&L_Move,       &&L_Probe,
+      &&L_Out,       &&L_In,        &&L_JumpIfZero, &&L_JumpIfNotZero,
+      &&L_IfNonZero, &&L_IfZero,    &&L_IfGe,       &&L_IfOdd,
+      &&L_Else,      &&L_EndIf,     &&L_MulAdd,     &&L_MulAddClear,
+      &&L_MulCells,  &&L_ShrAdd,    &&L_AndAdd,     &&L_DivMod,
+      &&L_Scan,      &&L_ClearScan, &&L_MoveJnz,    &&L_Halt,
   };
+
   static_assert(std::size(labels) == static_cast<std::size_t>(Op::Halt) + 1);
 
 #define BF_DISPATCH() goto *labels[static_cast<std::size_t>(ip->op)]
@@ -331,6 +332,13 @@ L_IfGe:
     BF_DISPATCH();
   }
   BF_NEXT();
+L_IfOdd:
+  if ((p[ip->off] & 1U) == 0U) {
+    ip = code + ip->arg + 1;
+    BF_DISPATCH();
+  }
+  BF_NEXT();
+
 L_Else:
   ip = code + ip->arg + 1;
   BF_DISPATCH();
@@ -372,6 +380,19 @@ L_MulCells:
       static_cast<unsigned>(ip->arg) * static_cast<unsigned>(p[ip->off]) *
           static_cast<unsigned>(p[ip->off3]));
   BF_NEXT();
+L_ShrAdd:
+  p[ip->off2] = static_cast<unsigned char>(
+      static_cast<unsigned>(p[ip->off2]) +
+      static_cast<unsigned>(ip->arg) * (static_cast<unsigned>(p[ip->off]) >>
+                                        static_cast<unsigned>(ip->flags)));
+  BF_NEXT();
+L_AndAdd:
+  p[ip->off2] = static_cast<unsigned char>(
+      static_cast<unsigned>(p[ip->off2]) +
+      static_cast<unsigned>(ip->arg) * (static_cast<unsigned>(p[ip->off]) &
+                                        static_cast<unsigned>(ip->flags)));
+  BF_NEXT();
+
 L_DivMod:
   {
     if (const std::uint8_t nv = p[ip->off]; nv != 0) {
@@ -465,6 +486,10 @@ L_Halt:
     case Op::IfGe:
       ip = (p[ip->off] < ip->flags) ? (code + ip->arg + 1) : (ip + 1);
       break;
+    case Op::IfOdd:
+      ip = ((p[ip->off] & 1U) == 0U) ? (code + ip->arg + 1) : (ip + 1);
+      break;
+
     case Op::Else:
       ip = code + ip->arg + 1;
       break;
@@ -512,6 +537,21 @@ L_Halt:
               static_cast<unsigned>(p[ip->off3]));
       ++ip;
       break;
+    case Op::ShrAdd:
+      p[ip->off2] = static_cast<unsigned char>(
+          static_cast<unsigned>(p[ip->off2]) +
+          static_cast<unsigned>(ip->arg) * (static_cast<unsigned>(p[ip->off]) >>
+                                            static_cast<unsigned>(ip->flags)));
+      ++ip;
+      break;
+    case Op::AndAdd:
+      p[ip->off2] = static_cast<unsigned char>(
+          static_cast<unsigned>(p[ip->off2]) +
+          static_cast<unsigned>(ip->arg) * (static_cast<unsigned>(p[ip->off]) &
+                                            static_cast<unsigned>(ip->flags)));
+      ++ip;
+      break;
+
     case Op::DivMod:
       if (const std::uint8_t nv = p[ip->off]; nv != 0) {
         const std::uint8_t flags = ip->flags;

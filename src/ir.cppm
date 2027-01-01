@@ -51,7 +51,8 @@ void rebase_loop_to_zero(std::vector<Ir> &code, Loop &loop) {
       off -= b;
       off2 -= b;
       off3 -= b;
-    } else if (op == Op::MulAdd || op == Op::MulAddClear) {
+    } else if (op == Op::MulAdd || op == Op::MulAddClear || op == Op::ShrAdd ||
+               op == Op::AndAdd) {
       off -= b;
       off2 -= b;
     } else if (op != Op::Move && op != Op::Scan && op != Op::ClearScan &&
@@ -103,8 +104,8 @@ void affine_add_scaled(Affine &dst, const Affine &src, const int k) {
 }
 
 // Замкнутая форма для счётных циклов с линейным телом
-// Add/Set/MulAdd/MulAddClear (и константными MulCells).
-// При отсутствии Set/known цикл сворачивается без дублирования первой итерации.
+// Add/Set/MulAdd/MulAddClear (константными MulCells и инволюциями периода 2
+// вида t' = c - t при шаге счётчика -1).
 [[nodiscard]] bool try_optimize_affine(std::vector<Ir> &code,
                                        const std::size_t open, const int base) {
   if (code.size() - open > 128) {
@@ -205,8 +206,14 @@ void affine_add_scaled(Affine &dst, const Affine &src, const int k) {
   const int d = gb.c;
 
   std::set<int> acc;
+  std::set<int> invs;
   for (const auto &[cell, e] : g) {
     if (cell == base) {
+      continue;
+    }
+    if (e.coef.size() == 1 && e.coef.begin()->first == cell &&
+        e.coef.begin()->second == 255) {
+      invs.insert(cell);
       continue;
     }
     const auto self = e.coef.find(cell);
@@ -217,6 +224,9 @@ void affine_add_scaled(Affine &dst, const Affine &src, const int k) {
       continue;
     }
     acc.insert(cell);
+  }
+  if (!invs.empty() && d != 255) {
+    return false;
   }
   for (const int y : acc) {
     for (const auto &[z, a] : g.at(y).coef) {
@@ -241,28 +251,72 @@ void affine_add_scaled(Affine &dst, const Affine &src, const int k) {
       if (z == y) {
         continue;
       }
-      if (const int k = mod256(nf * a); k != 0) {
-        tail.push_back(
-            {.op = Op::MulCells, .arg = k, .off = base, .off2 = y, .off3 = z});
+      if (invs.contains(z)) {
+        if (const int k = mod256(a * g.at(z).c); k != 0) {
+          tail.push_back({.op = Op::ShrAdd,
+                          .flags = 1U,
+                          .arg = k,
+                          .off = base,
+                          .off2 = y});
+        }
+      } else {
+        if (const int k = mod256(nf * a); k != 0) {
+          tail.push_back({.op = Op::MulCells,
+                          .arg = k,
+                          .off = base,
+                          .off2 = y,
+                          .off3 = z});
+        }
       }
     }
   }
-  if (!tail.empty() && tail.back().op == Op::MulAdd &&
-      tail.back().off == base && tail.back().off2 != base) {
+
+  std::size_t if_odd_rel = kNoIdx;
+  std::size_t end_odd_rel = kNoIdx;
+  if (!invs.empty()) {
+    if_odd_rel = tail.size();
+    tail.push_back({.op = Op::IfOdd, .off = base});
+    for (const int y : acc) {
+      for (const auto &[z, a] : g.at(y).coef) {
+        if (z != y && invs.contains(z)) {
+          tail.push_back({.op = Op::MulAdd, .arg = a, .off = z, .off2 = y});
+        }
+      }
+    }
+    for (const int t : invs) {
+      tail.push_back({.op = Op::MulAdd, .arg = 254, .off = t, .off2 = t});
+      if (const int ct = g.at(t).c; ct != 0) {
+        tail.push_back({.op = Op::Add, .arg = ct, .off = t});
+      }
+    }
+    end_odd_rel = tail.size();
+    tail.push_back({.op = Op::EndIf, .flags = 0, .off = base});
+    tail.push_back({.op = Op::Set, .arg = 0, .off = base});
+  } else if (!tail.empty() && tail.back().op == Op::MulAdd &&
+             tail.back().off == base && tail.back().off2 != base) {
     tail.back().op = Op::MulAddClear;
   } else {
     tail.push_back({.op = Op::Set, .arg = 0, .off = base});
   }
 
+  const auto patch_odd = [&](const std::size_t base_idx) {
+    if (if_odd_rel != kNoIdx) {
+      code[base_idx + if_odd_rel].arg = to_i32(base_idx + end_odd_rel);
+      code[base_idx + end_odd_rel].arg = to_i32(base_idx + if_odd_rel);
+    }
+  };
+
   if (known.empty()) {
-    if (tail.size() <= 4) {
+    if (invs.empty() && tail.size() <= 4) {
       code.erase(code.begin() + static_cast<std::ptrdiff_t>(open), code.end());
       code.insert(code.end(), tail.begin(), tail.end());
     } else {
       code.erase(code.begin() + static_cast<std::ptrdiff_t>(open + 1),
                  code.end());
       code[open].op = Op::IfNonZero;
+      const std::size_t base_idx = code.size();
       code.insert(code.end(), tail.begin(), tail.end());
+      patch_odd(base_idx);
       code.push_back({.op = Op::EndIf,
                       .flags = kEndIfPostZero,
                       .arg = to_i32(open),
@@ -273,7 +327,9 @@ void affine_add_scaled(Affine &dst, const Affine &src, const int k) {
   }
 
   code[open].op = Op::IfNonZero;
+  const std::size_t base_idx = code.size();
   code.insert(code.end(), tail.begin(), tail.end());
+  patch_odd(base_idx);
   code.push_back({.op = Op::EndIf,
                   .flags = kEndIfPostZero,
                   .arg = to_i32(open),
@@ -458,6 +514,8 @@ void affine_add_scaled(Affine &dst, const Affine &src, const int k) {
       break;
     case Op::MulAdd:
     case Op::MulCells:
+    case Op::ShrAdd:
+    case Op::AndAdd:
       if (ins.off2 == off) {
         return -1;
       }
@@ -477,6 +535,7 @@ void affine_add_scaled(Affine &dst, const Affine &src, const int k) {
     case Op::IfNonZero:
     case Op::IfZero:
     case Op::IfGe:
+    case Op::IfOdd:
     case Op::Else:
     case Op::Move:
     case Op::In:
@@ -567,7 +626,8 @@ export namespace bf {
         if (off == pending) {
           break;
         }
-      } else if (op == Op::MulAdd || op == Op::MulAddClear) {
+      } else if (op == Op::MulAdd || op == Op::MulAddClear ||
+                 op == Op::ShrAdd || op == Op::AndAdd) {
         if (off == pending || off2 == pending) {
           break;
         }
@@ -712,6 +772,9 @@ export namespace bf {
   ProgramIr prog = pre_evaluate(result);
   if ((!prog.pre_output.empty() || prog.code.size() != before_pre) &&
       prog.code.size() > 1) {
+    optimize_ir_passes(prog.code, true);
+  }
+  if (prog.code.size() > 1 && fuse_strided_loops(prog.code)) {
     optimize_ir_passes(prog.code, true);
   }
   return prog;
